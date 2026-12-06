@@ -141,20 +141,12 @@ jobs:
                   lho = int(ze["localHeaderOffset"])
                   comp_size = int(ze["compressedSize"])
                   method = int(ze["compressionMethod"])
-                  if comp_size <= 0:
-                      raise RuntimeError("ZIP entry has zero compressed bytes")
-                  if method not in (0, 8):
-                      raise RuntimeError(f"Unsupported ZIP compression method: {method}")
                   head_req = urllib.request.Request(
                       src_url,
                       headers={"Range": f"bytes={lho}-{lho+29}", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
                   )
                   with urllib.request.urlopen(head_req, timeout=30) as r:
-                      if getattr(r, "status", None) != 206:
-                          raise RuntimeError(f"Remote server ignored HTTP Range request (HTTP {getattr(r, 'status', '?')}; expected 206 Partial Content)")
-                      lh = r.read(30)
-                  if len(lh) < 30 or lh[:4] != b"PK" + bytes([3, 4]):
-                      raise RuntimeError("Invalid ZIP local file header signature")
+                      lh = r.read()
                   fn_len, ex_len = struct.unpack("<HH", lh[26:30])
                   data_start = lho + 30 + fn_len + ex_len
                   data_end = data_start + comp_size - 1
@@ -168,10 +160,8 @@ jobs:
                   last_rep = t0
                   last_spd = "—"
                   with urllib.request.urlopen(data_req, timeout=300) as r, open(in_file, "wb") as f:
-                      if getattr(r, "status", None) != 206:
-                          raise RuntimeError(f"Remote server ignored HTTP Range request for entry stream (HTTP {getattr(r, 'status', '?')}; expected 206 Partial Content)")
-                      while done_b < comp_size:
-                          chunk = r.read(min(262144, comp_size - done_b))
+                      while True:
+                          chunk = r.read(262144)
                           if not chunk:
                               break
                           f.write(decomp.decompress(chunk) if decomp else chunk)
@@ -188,8 +178,6 @@ jobs:
                               last_rep = now
                       if decomp:
                           f.write(decomp.flush())
-                  if done_b < comp_size:
-                      raise RuntimeError(f"Truncated ZIP entry byte-range stream ({done_b}/{comp_size} bytes)")
                   report("zip_extraction", 100, 0, last_spd)
                   time.sleep(0.5)
               else:
@@ -239,22 +227,17 @@ jobs:
               if video_idx is None:
                   raise RuntimeError("No main video stream found")
 
-              keep_all_langs = ("*" in selected_langs) or (len(selected_langs) == 0)
               audio_map = {}
-              ordered_langs = []
               for s in streams:
                   if s.get("codec_type") != "audio":
                       continue
                   lang = (s.get("tags", {}).get("language") or "und").lower()[:3]
                   br = int(s.get("bit_rate") or 0)
-                  if keep_all_langs or (lang in selected_langs):
-                      if lang not in audio_map:
-                          ordered_langs.append(lang)
+                  if lang in selected_langs:
                       prev = audio_map.get(lang)
                       if not prev or br > prev[1]:
                           audio_map[lang] = (s["index"], br)
 
-              target_langs = ordered_langs if keep_all_langs else selected_langs
               cmd = [
                   "ffmpeg", "-y", "-i", in_file,
                   "-map", f"0:{video_idx}",
@@ -262,7 +245,7 @@ jobs:
                   "-vf", "scale=-2:'min(ih,540)'", "-pix_fmt", "yuv420p",
               ]
               out_a = 0
-              for lang in target_langs:
+              for lang in selected_langs:
                   if lang in audio_map:
                       idx, br = audio_map[lang]
                       target_kbps = max(64, min(196, (br // 1000) if br > 0 else 128))
@@ -333,36 +316,15 @@ jobs:
               sha = h.hexdigest()
 
               blomp_uploaded = False
-              blomp_slot = None
-              blomp_check_req = urllib.request.Request(
-                  f"{CONTROL_URL}/api/worker/blomp/check",
-                  data=json.dumps({
-                      "jobId": JOB_ID,
-                      "attemptId": ATTEMPT_ID,
-                      "generation": GENERATION,
-                      "grantToken": GRANT_TOKEN,
-                      "totalBytes": total_out,
-                  }).encode(),
-                  headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
-                  method="POST",
-              )
-              try:
-                  with urllib.request.urlopen(blomp_check_req, timeout=30) as b_resp:
-                      b_raw = b_resp.read().decode("utf-8", errors="replace")
-                      blomp_decision = json.loads(b_raw)
-              except Exception as b_err:
-                  print(f"Blomp live check warning: {b_err}", file=sys.stderr)
-                  blomp_decision = {"shouldUpload": False}
-
-              if blomp_decision.get("shouldUpload") and blomp_decision.get("blompUploadUrl"):
-                  blomp_slot = blomp_decision.get("blompSlot")
+              blomp_slot = grant.get("blompSlot")
+              if grant.get("blompUploadUrl"):
                   report("uploading_blomp", 10, None, "Uploading to Blomp...")
                   b_res = subprocess.run(
                       [
                           "curl", "-fsS", "--retry", "2", "--max-time", "600",
                           "-T", out_file,
                           "-H", "Content-Type: video/mp4",
-                          blomp_decision["blompUploadUrl"],
+                          grant["blompUploadUrl"],
                       ],
                       capture_output=True,
                       text=True,
