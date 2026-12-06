@@ -37,10 +37,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
-      - name: Install runtime dependencies
+      - name: Preparing runner environment
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          ATTEMPT_ID: ${{ inputs.attempt_id }}
+          GENERATION: ${{ inputs.generation }}
+          CONTROL_URL: ${{ inputs.control_url }}
+          GRANT_TOKEN: ${{ inputs.grant_token }}
         run: |
+          curl -s -m 10 -X POST "${CONTROL_URL%/}/api/worker/progress"             -H "Content-Type: application/json"             -H "User-Agent: PTS-Worker/1.0"             -d "{"jobId":"$JOB_ID","attemptId":"$ATTEMPT_ID","generation":$GENERATION,"grantToken":"$GRANT_TOKEN","seq":1,"stage":"installing_deps","progress":10,"speedLabel":"Connecting runner..."}" || true
+
+      - name: Install runtime dependencies
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          ATTEMPT_ID: ${{ inputs.attempt_id }}
+          GENERATION: ${{ inputs.generation }}
+          CONTROL_URL: ${{ inputs.control_url }}
+          GRANT_TOKEN: ${{ inputs.grant_token }}
+        run: |
+          curl -s -m 10 -X POST "${CONTROL_URL%/}/api/worker/progress"             -H "Content-Type: application/json"             -H "User-Agent: PTS-Worker/1.0"             -d "{"jobId":"$JOB_ID","attemptId":"$ATTEMPT_ID","generation":$GENERATION,"grantToken":"$GRANT_TOKEN","seq":2,"stage":"installing_deps","progress":30,"speedLabel":"Updating package index..."}" || true
           sudo apt-get update -qq
+          curl -s -m 10 -X POST "${CONTROL_URL%/}/api/worker/progress"             -H "Content-Type: application/json"             -H "User-Agent: PTS-Worker/1.0"             -d "{"jobId":"$JOB_ID","attemptId":"$ATTEMPT_ID","generation":$GENERATION,"grantToken":"$GRANT_TOKEN","seq":3,"stage":"installing_deps","progress":60,"speedLabel":"Installing ffmpeg & tools..."}" || true
           sudo apt-get install -y -qq ffmpeg curl jq python3
+          curl -s -m 10 -X POST "${CONTROL_URL%/}/api/worker/progress"             -H "Content-Type: application/json"             -H "User-Agent: PTS-Worker/1.0"             -d "{"jobId":"$JOB_ID","attemptId":"$ATTEMPT_ID","generation":$GENERATION,"grantToken":"$GRANT_TOKEN","seq":4,"stage":"installing_deps","progress":100,"speedLabel":"Dependencies installed"}" || true
+
       - name: Execute PTS worker pipeline
         env:
           CORRELATION_ID: ${{ inputs.correlation_id }}
@@ -58,7 +78,7 @@ jobs:
           ATTEMPT_ID = os.environ["ATTEMPT_ID"]
           GENERATION = int(os.environ["GENERATION"])
           GRANT_TOKEN = os.environ["GRANT_TOKEN"]
-          seq = 0
+          seq = 4
 
           def report(stage, progress, eta=None, speed=None):
               global seq
