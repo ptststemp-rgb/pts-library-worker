@@ -82,238 +82,322 @@ jobs:
               except Exception as e:
                   print(f"report warning ({stage} {progress}%): {e}", file=sys.stderr)
 
-          # 1. Report dependency installation progress and install packages
-          report("installing_deps", 10, None, "Connecting runner...")
-          report("installing_deps", 30, None, "Updating package index...")
-          subprocess.run(["sudo", "apt-get", "update", "-qq"], check=True)
-          report("installing_deps", 60, None, "Installing ffmpeg & tools...")
-          subprocess.run(["sudo", "apt-get", "install", "-y", "-qq", "ffmpeg", "curl", "jq"], check=True)
-          report("installing_deps", 100, None, "Dependencies ready")
-
-          grant_req = urllib.request.Request(
-              f"{CONTROL_URL}/api/worker/grant/exchange",
-              data=json.dumps({
+          def report_fail(msg):
+              body = json.dumps({
                   "jobId": JOB_ID,
                   "attemptId": ATTEMPT_ID,
                   "generation": GENERATION,
                   "grantToken": GRANT_TOKEN,
-              }).encode(),
-              headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
-              method="POST",
-          )
-          with urllib.request.urlopen(grant_req, timeout=30) as resp:
-              ct = resp.headers.get("Content-Type", "")
-              raw = resp.read().decode("utf-8", errors="replace")
-              if "json" not in ct.lower():
-                  raise RuntimeError(f"Grant exchange returned non-JSON ({ct})")
-              grant = json.loads(raw)
-
-          src_url = grant["sourceUrl"]
-          src_kind = grant["sourceKind"]
-          selected_langs = [s.lower() for s in grant.get("selectedLanguages") or []]
-          in_file = "/tmp/input.bin"
-          out_file = "/tmp/output.mp4"
-
-          if src_kind == "zip_entry" and grant.get("zipEntry"):
-              ze = grant["zipEntry"]
-              report("zip_extraction", 0, None, "Connecting...")
-              lho = int(ze["localHeaderOffset"])
-              comp_size = int(ze["compressedSize"])
-              method = int(ze["compressionMethod"])
-              head_req = urllib.request.Request(
-                  src_url,
-                  headers={"Range": f"bytes={lho}-{lho+29}", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
-              )
-              with urllib.request.urlopen(head_req, timeout=30) as r:
-                  lh = r.read()
-              fn_len, ex_len = struct.unpack("<HH", lh[26:30])
-              data_start = lho + 30 + fn_len + ex_len
-              data_end = data_start + comp_size - 1
-              data_req = urllib.request.Request(
-                  src_url,
-                  headers={"Range": f"bytes={data_start}-{data_end}", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
-              )
-              decomp = zlib.decompressobj(-zlib.MAX_WBITS) if method == 8 else None
-              done_b = 0
-              t0 = time.time()
-              last_rep = t0
-              last_spd = "—"
-              with urllib.request.urlopen(data_req, timeout=300) as r, open(in_file, "wb") as f:
-                  while True:
-                      chunk = r.read(262144)
-                      if not chunk:
-                          break
-                      f.write(decomp.decompress(chunk) if decomp else chunk)
-                      done_b += len(chunk)
-                      now = time.time()
-                      if now - last_rep >= 1.0 or (done_b > 0 and last_rep == t0):
-                          dt = max(now - t0, 0.1)
-                          bps = done_b / dt
-                          spd = f"{bps/1048576:.1f} MB/s" if bps >= 1048576 else f"{bps/1024:.0f} KB/s"
-                          last_spd = spd
-                          pct = min(99, round(done_b * 100 / max(comp_size, 1), 1))
-                          eta = int((comp_size - done_b) / bps) if comp_size > done_b and bps > 0 else None
-                          report("zip_extraction", pct, eta, spd)
-                          last_rep = now
-                  if decomp:
-                      f.write(decomp.flush())
-              report("zip_extraction", 100, 0, last_spd)
-              time.sleep(0.5)
-          else:
-              report("downloading", 0, None, "Connecting...")
-              t0 = time.time()
-              last_rep = t0
-              done_b = 0
-              last_spd = "—"
+                  "error": str(msg)[:500],
+              }).encode()
               req = urllib.request.Request(
-                  src_url,
-                  headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
+                  f"{CONTROL_URL}/api/worker/fail",
+                  data=body,
+                  headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                  method="POST",
               )
-              with urllib.request.urlopen(req, timeout=300) as r, open(in_file, "wb") as f:
-                  total_b = int(r.headers.get("Content-Length") or 0)
+              try:
+                  with urllib.request.urlopen(req, timeout=15):
+                      pass
+              except Exception as e:
+                  print(f"fail report error: {e}", file=sys.stderr)
+
+          def run_pipeline():
+              # 1. Report dependency installation progress and install packages
+              report("installing_deps", 10, None, "Connecting runner...")
+              report("installing_deps", 30, None, "Updating package index...")
+              subprocess.run(["sudo", "apt-get", "update", "-qq"], check=True)
+              report("installing_deps", 60, None, "Installing ffmpeg & tools...")
+              subprocess.run(["sudo", "apt-get", "install", "-y", "-qq", "ffmpeg", "curl", "jq"], check=True)
+              report("installing_deps", 100, None, "Dependencies ready")
+
+              grant_req = urllib.request.Request(
+                  f"{CONTROL_URL}/api/worker/grant/exchange",
+                  data=json.dumps({
+                      "jobId": JOB_ID,
+                      "attemptId": ATTEMPT_ID,
+                      "generation": GENERATION,
+                      "grantToken": GRANT_TOKEN,
+                  }).encode(),
+                  headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(grant_req, timeout=30) as resp:
+                  ct = resp.headers.get("Content-Type", "")
+                  raw = resp.read().decode("utf-8", errors="replace")
+                  if "json" not in ct.lower():
+                      raise RuntimeError(f"Grant exchange returned non-JSON ({ct})")
+                  grant = json.loads(raw)
+
+              src_url = grant["sourceUrl"]
+              src_kind = grant["sourceKind"]
+              selected_langs = [s.lower() for s in grant.get("selectedLanguages") or []]
+              in_file = "/tmp/input.bin"
+              out_file = "/tmp/output.mp4"
+
+              if src_kind == "zip_entry" and grant.get("zipEntry"):
+                  ze = grant["zipEntry"]
+                  report("zip_extraction", 0, None, "Connecting...")
+                  lho = int(ze["localHeaderOffset"])
+                  comp_size = int(ze["compressedSize"])
+                  method = int(ze["compressionMethod"])
+                  head_req = urllib.request.Request(
+                      src_url,
+                      headers={"Range": f"bytes={lho}-{lho+29}", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
+                  )
+                  with urllib.request.urlopen(head_req, timeout=30) as r:
+                      lh = r.read()
+                  fn_len, ex_len = struct.unpack("<HH", lh[26:30])
+                  data_start = lho + 30 + fn_len + ex_len
+                  data_end = data_start + comp_size - 1
+                  data_req = urllib.request.Request(
+                      src_url,
+                      headers={"Range": f"bytes={data_start}-{data_end}", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
+                  )
+                  decomp = zlib.decompressobj(-zlib.MAX_WBITS) if method == 8 else None
+                  done_b = 0
+                  t0 = time.time()
+                  last_rep = t0
+                  last_spd = "—"
+                  with urllib.request.urlopen(data_req, timeout=300) as r, open(in_file, "wb") as f:
+                      while True:
+                          chunk = r.read(262144)
+                          if not chunk:
+                              break
+                          f.write(decomp.decompress(chunk) if decomp else chunk)
+                          done_b += len(chunk)
+                          now = time.time()
+                          if now - last_rep >= 1.0 or (done_b > 0 and last_rep == t0):
+                              dt = max(now - t0, 0.1)
+                              bps = done_b / dt
+                              spd = f"{bps/1048576:.1f} MB/s" if bps >= 1048576 else f"{bps/1024:.0f} KB/s"
+                              last_spd = spd
+                              pct = min(99, round(done_b * 100 / max(comp_size, 1), 1))
+                              eta = int((comp_size - done_b) / bps) if comp_size > done_b and bps > 0 else None
+                              report("zip_extraction", pct, eta, spd)
+                              last_rep = now
+                      if decomp:
+                          f.write(decomp.flush())
+                  report("zip_extraction", 100, 0, last_spd)
+                  time.sleep(0.5)
+              else:
+                  report("downloading", 0, None, "Connecting...")
+                  t0 = time.time()
+                  last_rep = t0
+                  done_b = 0
+                  last_spd = "—"
+                  req = urllib.request.Request(
+                      src_url,
+                      headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
+                  )
+                  with urllib.request.urlopen(req, timeout=300) as r, open(in_file, "wb") as f:
+                      total_b = int(r.headers.get("Content-Length") or 0)
+                      while True:
+                          chunk = r.read(262144)
+                          if not chunk:
+                              break
+                          f.write(chunk)
+                          done_b += len(chunk)
+                          now = time.time()
+                          if now - last_rep >= 1.0 or (done_b > 0 and last_rep == t0):
+                              dt = max(now - t0, 0.1)
+                              bps = done_b / dt
+                              spd = f"{bps/1048576:.1f} MB/s" if bps >= 1048576 else f"{bps/1024:.0f} KB/s"
+                              last_spd = spd
+                              pct = min(99, round(done_b * 100 / total_b, 1)) if total_b > 0 else 0
+                              eta = int((total_b - done_b) / bps) if total_b > done_b and bps > 0 else None
+                              report("downloading", pct, eta, spd)
+                              last_rep = now
+                  report("downloading", 100, 0, last_spd)
+                  time.sleep(0.5)
+
+              report("analyzing", 20, None, "Probing streams...")
+              probe_raw = subprocess.check_output(
+                  ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", in_file]
+              )
+              probe = json.loads(probe_raw)
+              streams = probe.get("streams") or []
+              duration_us = max(1, int(float(probe.get("format", {}).get("duration") or 0) * 1_000_000))
+
+              video_idx = None
+              for s in streams:
+                  if s.get("codec_type") == "video" and not (s.get("disposition", {}).get("attached_pic")):
+                      video_idx = s["index"]
+                      break
+              if video_idx is None:
+                  raise RuntimeError("No main video stream found")
+
+              audio_map = {}
+              for s in streams:
+                  if s.get("codec_type") != "audio":
+                      continue
+                  lang = (s.get("tags", {}).get("language") or "und").lower()[:3]
+                  br = int(s.get("bit_rate") or 0)
+                  if lang in selected_langs:
+                      prev = audio_map.get(lang)
+                      if not prev or br > prev[1]:
+                          audio_map[lang] = (s["index"], br)
+
+              cmd = [
+                  "ffmpeg", "-y", "-i", in_file,
+                  "-map", f"0:{video_idx}",
+                  "-c:v", "libx264", "-preset", "slow", "-crf", "26",
+                  "-vf", "scale=-2:'min(ih,540)'", "-pix_fmt", "yuv420p",
+              ]
+              out_a = 0
+              for lang in selected_langs:
+                  if lang in audio_map:
+                      idx, br = audio_map[lang]
+                      target_kbps = max(64, min(196, (br // 1000) if br > 0 else 128))
+                      cmd += [
+                          "-map", f"0:{idx}",
+                          f"-c:a:{out_a}", "aac",
+                          f"-ac:a:{out_a}", "2",
+                          f"-b:a:{out_a}", f"{target_kbps}k",
+                          f"-metadata:s:a:{out_a}", f"language={lang}",
+                      ]
+                      out_a += 1
+
+              cmd += ["-sn", "-dn", "-map_chapters", "-1", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", out_file]
+              report("encoding", 0, None, "Starting encoder...")
+              proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              t_enc_start = time.time()
+              last_rep = t_enc_start
+              cur_us = 0
+              cur_speed = None
+              speed_mult = 0.0
+              for line in proc.stdout:
+                  line = line.strip()
+                  if line.startswith("out_time_us="):
+                      try: cur_us = int(line.split("=", 1)[1])
+                      except ValueError: pass
+                  elif line.startswith("speed="):
+                      cur_speed = line.split("=", 1)[1].strip()
+                      if cur_speed:
+                          s_clean = cur_speed.rstrip("x").strip()
+                          try: speed_mult = float(s_clean)
+                          except ValueError: speed_mult = 0.0
+                  elif line == "progress=continue" and time.time() - last_rep >= 1.5:
+                      pct = min(99, round(cur_us * 100 / duration_us, 1))
+                      rem_us = max(0, duration_us - cur_us)
+                      eta_sec = None
+                      if speed_mult > 0.05:
+                          eta_sec = int((rem_us / 1_000_000) / speed_mult)
+                      else:
+                          elapsed = max(time.time() - t_enc_start, 0.5)
+                          if cur_us > 0:
+                              eta_sec = int((rem_us * elapsed) / cur_us)
+                      if eta_sec is not None:
+                          eta_sec = max(0, min(86400, eta_sec))
+                      report("encoding", pct, eta_sec, cur_speed)
+                      last_rep = time.time()
+              rc = proc.wait()
+              if rc != 0:
+                  raise RuntimeError(proc.stderr.read()[-400:])
+              report("encoding", 100, 0, cur_speed)
+              report("verifying", 50, None, "Validating 540p publish gates...")
+
+              ver_raw = subprocess.check_output(
+                  ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", out_file]
+              )
+              ver = json.loads(ver_raw)
+              vs = [s for s in ver.get("streams", []) if s.get("codec_type") == "video"]
+              if len(vs) != 1 or vs[0].get("codec_name") != "h264" or int(vs[0].get("height") or 9999) > 540:
+                  raise RuntimeError("Publish gate verification failed")
+
+              h = hashlib.sha256()
+              total_out = os.path.getsize(out_file)
+              with open(out_file, "rb") as f:
                   while True:
-                      chunk = r.read(262144)
+                      blk = f.read(4194304)
+                      if not blk:
+                          break
+                      h.update(blk)
+              sha = h.hexdigest()
+
+              blomp_uploaded = False
+              blomp_slot = grant.get("blompSlot")
+              if grant.get("blompUploadUrl"):
+                  report("uploading_blomp", 10, None, "Uploading to Blomp...")
+                  b_res = subprocess.run(
+                      [
+                          "curl", "-fsS", "--retry", "2", "--max-time", "600",
+                          "-T", out_file,
+                          "-H", "Content-Type: video/mp4",
+                          grant["blompUploadUrl"],
+                      ],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if b_res.returncode == 0:
+                      blomp_uploaded = True
+                      report("uploading_blomp", 100, 0, "Uploaded to Blomp")
+                  else:
+                      print(f"Blomp upload warning: {b_res.stderr[:300]}", file=sys.stderr)
+
+              report("transferring_vps", 0, None, "Preparing transfer...")
+              CHUNK_SIZE = 12 * 1024 * 1024  # 12 MB chunks stay safely below Cloud Run 32 MB limit
+              t_up = time.time()
+              sent_b = 0
+              with open(out_file, "rb") as f:
+                  offset = 0
+                  while offset < total_out:
+                      chunk = f.read(CHUNK_SIZE)
                       if not chunk:
                           break
-                      f.write(chunk)
-                      done_b += len(chunk)
-                      now = time.time()
-                      if now - last_rep >= 1.0 or (done_b > 0 and last_rep == t0):
-                          dt = max(now - t0, 0.1)
-                          bps = done_b / dt
-                          spd = f"{bps/1048576:.1f} MB/s" if bps >= 1048576 else f"{bps/1024:.0f} KB/s"
-                          last_spd = spd
-                          pct = min(99, round(done_b * 100 / total_b, 1)) if total_b > 0 else 0
-                          eta = int((total_b - done_b) / bps) if total_b > done_b and bps > 0 else None
-                          report("downloading", pct, eta, spd)
-                          last_rep = now
-              report("downloading", 100, 0, last_spd)
-              time.sleep(0.5)
+                      for attempt in range(3):
+                          c_req = urllib.request.Request(
+                              f"{CONTROL_URL}/api/worker/upload/{JOB_ID}/{ATTEMPT_ID}/chunk",
+                              data=chunk,
+                              headers={
+                                  "Content-Type": "application/octet-stream",
+                                  "User-Agent": "PTS-Worker/1.0",
+                                  "x-pts-grant": GRANT_TOKEN,
+                                  "x-pts-generation": str(GENERATION),
+                                  "x-pts-offset": str(offset),
+                                  "x-pts-total": str(total_out),
+                              },
+                              method="POST",
+                          )
+                          try:
+                              with urllib.request.urlopen(c_req, timeout=180) as resp:
+                                  if resp.status >= 400:
+                                      raise RuntimeError(f"Chunk upload rejected: HTTP {resp.status}")
+                              break
+                          except Exception as ce:
+                              if attempt == 2:
+                                  raise RuntimeError(f"VPS chunk upload failed at offset {offset}: {ce}")
+                              time.sleep(2 ** attempt)
+                      offset += len(chunk)
+                      sent_b = offset
+                      dt = max(time.time() - t_up, 0.1)
+                      bps = sent_b / dt
+                      spd = f"{bps/1048576:.1f} MB/s" if bps >= 1048576 else f"{bps/1024:.0f} KB/s"
+                      pct = min(98, round(sent_b * 100 / max(total_out, 1), 1))
+                      eta = int((total_out - sent_b) / bps) if total_out > sent_b and bps > 0 else 0
+                      report("transferring_vps", pct, eta, spd)
 
-          report("analyzing", 20, None, "Probing streams...")
-          probe_raw = subprocess.check_output(
-              ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", in_file]
-          )
-          probe = json.loads(probe_raw)
-          streams = probe.get("streams") or []
-          duration_us = max(1, int(float(probe.get("format", {}).get("duration") or 0) * 1_000_000))
+              commit_req = urllib.request.Request(
+                  f"{CONTROL_URL}/api/worker/upload/{JOB_ID}/{ATTEMPT_ID}/commit",
+                  data=json.dumps({
+                      "grantToken": GRANT_TOKEN,
+                      "generation": GENERATION,
+                      "expectedSha256": sha,
+                      "totalBytes": total_out,
+                      "blompUploaded": blomp_uploaded,
+                      "blompSlot": blomp_slot,
+                  }).encode(),
+                  headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(commit_req, timeout=120) as resp:
+                  if resp.status >= 400:
+                      raise RuntimeError(f"VPS commit rejected: HTTP {resp.status}")
+              print("Completed job", JOB_ID)
 
-          video_idx = None
-          for s in streams:
-              if s.get("codec_type") == "video" and not (s.get("disposition", {}).get("attached_pic")):
-                  video_idx = s["index"]
-                  break
-          if video_idx is None:
-              raise RuntimeError("No main video stream found")
-
-          audio_map = {}
-          for s in streams:
-              if s.get("codec_type") != "audio":
-                  continue
-              lang = (s.get("tags", {}).get("language") or "und").lower()[:3]
-              br = int(s.get("bit_rate") or 0)
-              if lang in selected_langs:
-                  prev = audio_map.get(lang)
-                  if not prev or br > prev[1]:
-                      audio_map[lang] = (s["index"], br)
-
-          cmd = [
-              "ffmpeg", "-y", "-i", in_file,
-              "-map", f"0:{video_idx}",
-              "-c:v", "libx264", "-preset", "slow", "-crf", "26",
-              "-vf", "scale=-2:'min(ih,540)'", "-pix_fmt", "yuv420p",
-          ]
-          out_a = 0
-          for lang in selected_langs:
-              if lang in audio_map:
-                  idx, br = audio_map[lang]
-                  target_kbps = max(64, min(196, (br // 1000) if br > 0 else 128))
-                  cmd += [
-                      "-map", f"0:{idx}",
-                      f"-c:a:{out_a}", "aac",
-                      f"-ac:a:{out_a}", "2",
-                      f"-b:a:{out_a}", f"{target_kbps}k",
-                      f"-metadata:s:a:{out_a}", f"language={lang}",
-                  ]
-                  out_a += 1
-
-          cmd += ["-sn", "-dn", "-map_chapters", "-1", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", out_file]
-          report("encoding", 0, None, "Starting encoder...")
-          proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-          t_enc_start = time.time()
-          last_rep = t_enc_start
-          cur_us = 0
-          cur_speed = None
-          speed_mult = 0.0
-          for line in proc.stdout:
-              line = line.strip()
-              if line.startswith("out_time_us="):
-                  try: cur_us = int(line.split("=", 1)[1])
-                  except ValueError: pass
-              elif line.startswith("speed="):
-                  cur_speed = line.split("=", 1)[1].strip()
-                  if cur_speed:
-                      s_clean = cur_speed.rstrip("x").strip()
-                      try: speed_mult = float(s_clean)
-                      except ValueError: speed_mult = 0.0
-              elif line == "progress=continue" and time.time() - last_rep >= 1.5:
-                  pct = min(99, round(cur_us * 100 / duration_us, 1))
-                  rem_us = max(0, duration_us - cur_us)
-                  eta_sec = None
-                  if speed_mult > 0.05:
-                      eta_sec = int((rem_us / 1_000_000) / speed_mult)
-                  else:
-                      elapsed = max(time.time() - t_enc_start, 0.5)
-                      if cur_us > 0:
-                          eta_sec = int((rem_us * elapsed) / cur_us)
-                  if eta_sec is not None:
-                      eta_sec = max(0, min(86400, eta_sec))
-                  report("encoding", pct, eta_sec, cur_speed)
-                  last_rep = time.time()
-          rc = proc.wait()
-          if rc != 0:
-              raise RuntimeError(proc.stderr.read()[-400:])
-          report("encoding", 100, 0, cur_speed)
-          report("verifying", 50, None, "Validating 540p publish gates...")
-
-          ver_raw = subprocess.check_output(
-              ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", out_file]
-          )
-          ver = json.loads(ver_raw)
-          vs = [s for s in ver.get("streams", []) if s.get("codec_type") == "video"]
-          if len(vs) != 1 or vs[0].get("codec_name") != "h264" or int(vs[0].get("height") or 9999) > 540:
-              raise RuntimeError("Publish gate verification failed")
-
-          with open(out_file, "rb") as f:
-              out_bytes = f.read()
-          sha = hashlib.sha256(out_bytes).hexdigest()
-
-          if grant.get("blompUploadUrl"):
-              report("uploading_blomp", 10, None, "Uploading to Blomp...")
-              b_req = urllib.request.Request(grant["blompUploadUrl"], data=out_bytes, headers={"Content-Type": "video/mp4"}, method="PUT")
-              try:
-                  with urllib.request.urlopen(b_req, timeout=300):
-                      pass
-                  report("uploading_blomp", 100, 0, "Uploaded to Blomp")
-              except Exception as e:
-                  print(f"Blomp upload error: {e}", file=sys.stderr)
-
-          report("transferring_vps", 10, None, "Saving to VPS...")
-          up_req = urllib.request.Request(
-              f"{CONTROL_URL}/api/worker/upload/{JOB_ID}/{ATTEMPT_ID}",
-              data=out_bytes,
-              headers={
-                  "Content-Type": "application/octet-stream",
-                  "User-Agent": "PTS-Worker/1.0",
-                  "x-pts-grant": GRANT_TOKEN,
-                  "x-pts-generation": str(GENERATION),
-                  "x-pts-sha256": sha,
-              },
-              method="PUT",
-          )
-          with urllib.request.urlopen(up_req, timeout=300) as resp:
-              if resp.status >= 400:
-                  raise RuntimeError(f"VPS upload rejected: {resp.status}")
-          report("transferring_vps", 100, 0, "Saved to VPS")
-          print("Completed job", JOB_ID)
+          try:
+              run_pipeline()
+          except Exception as exc:
+              report_fail(str(exc))
+              raise
           PY
