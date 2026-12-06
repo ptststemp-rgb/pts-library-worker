@@ -39,12 +39,12 @@ jobs:
     steps:
       - name: Execute PTS worker pipeline
         env:
-          CORRELATION_ID: ${{ inputs.correlation_id }}
-          JOB_ID: ${{ inputs.job_id }}
-          ATTEMPT_ID: ${{ inputs.attempt_id }}
-          GENERATION: ${{ inputs.generation }}
-          CONTROL_URL: ${{ inputs.control_url }}
-          GRANT_TOKEN: ${{ inputs.grant_token }}
+          CORRELATION_ID: \${{ inputs.correlation_id }}
+          JOB_ID: \${{ inputs.job_id }}
+          ATTEMPT_ID: \${{ inputs.attempt_id }}
+          GENERATION: \${{ inputs.generation }}
+          CONTROL_URL: \${{ inputs.control_url }}
+          GRANT_TOKEN: \${{ inputs.grant_token }}
         run: |
           python3 - <<'PY'
           import hashlib, json, os, re, struct, subprocess, sys, time, urllib.request, zlib
@@ -80,8 +80,7 @@ jobs:
                   with urllib.request.urlopen(req, timeout=15):
                       pass
               except Exception as e:
-                  sys.stderr.write(f"report warning ({stage} {progress}%): {e}
-")
+                  sys.stderr.write(f"report warning ({stage} {progress}%): {e}\n")
 
           # 1. Report dependency installation progress and install packages
           report("installing_deps", 10, None, "Connecting runner...")
@@ -297,8 +296,7 @@ jobs:
                       pass
                   report("uploading_blomp", 100, 0, "Uploaded to Blomp")
               except Exception as e:
-                  sys.stderr.write(f"Blomp upload error: {e}
-")
+                  sys.stderr.write(f"Blomp upload error: {e}\n")
 
           report("transferring_vps", 10, None, "Saving to VPS...")
           up_req = urllib.request.Request(
