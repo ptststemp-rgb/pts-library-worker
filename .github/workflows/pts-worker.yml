@@ -141,12 +141,20 @@ jobs:
                   lho = int(ze["localHeaderOffset"])
                   comp_size = int(ze["compressedSize"])
                   method = int(ze["compressionMethod"])
+                  if comp_size <= 0:
+                      raise RuntimeError("ZIP entry has zero compressed bytes")
+                  if method not in (0, 8):
+                      raise RuntimeError(f"Unsupported ZIP compression method: {method}")
                   head_req = urllib.request.Request(
                       src_url,
                       headers={"Range": f"bytes={lho}-{lho+29}", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
                   )
                   with urllib.request.urlopen(head_req, timeout=30) as r:
-                      lh = r.read()
+                      if getattr(r, "status", None) != 206:
+                          raise RuntimeError(f"Remote server ignored HTTP Range request (HTTP {getattr(r, 'status', '?')}; expected 206 Partial Content)")
+                      lh = r.read(30)
+                  if len(lh) < 30 or lh[:4] != b"PK" + bytes([3, 4]):
+                      raise RuntimeError("Invalid ZIP local file header signature")
                   fn_len, ex_len = struct.unpack("<HH", lh[26:30])
                   data_start = lho + 30 + fn_len + ex_len
                   data_end = data_start + comp_size - 1
@@ -160,8 +168,10 @@ jobs:
                   last_rep = t0
                   last_spd = "—"
                   with urllib.request.urlopen(data_req, timeout=300) as r, open(in_file, "wb") as f:
-                      while True:
-                          chunk = r.read(262144)
+                      if getattr(r, "status", None) != 206:
+                          raise RuntimeError(f"Remote server ignored HTTP Range request for entry stream (HTTP {getattr(r, 'status', '?')}; expected 206 Partial Content)")
+                      while done_b < comp_size:
+                          chunk = r.read(min(262144, comp_size - done_b))
                           if not chunk:
                               break
                           f.write(decomp.decompress(chunk) if decomp else chunk)
@@ -178,6 +188,8 @@ jobs:
                               last_rep = now
                       if decomp:
                           f.write(decomp.flush())
+                  if done_b < comp_size:
+                      raise RuntimeError(f"Truncated ZIP entry byte-range stream ({done_b}/{comp_size} bytes)")
                   report("zip_extraction", 100, 0, last_spd)
                   time.sleep(0.5)
               else:
