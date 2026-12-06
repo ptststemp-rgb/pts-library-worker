@@ -239,17 +239,22 @@ jobs:
               if video_idx is None:
                   raise RuntimeError("No main video stream found")
 
+              keep_all_langs = ("*" in selected_langs) or (len(selected_langs) == 0)
               audio_map = {}
+              ordered_langs = []
               for s in streams:
                   if s.get("codec_type") != "audio":
                       continue
                   lang = (s.get("tags", {}).get("language") or "und").lower()[:3]
                   br = int(s.get("bit_rate") or 0)
-                  if lang in selected_langs:
+                  if keep_all_langs or (lang in selected_langs):
+                      if lang not in audio_map:
+                          ordered_langs.append(lang)
                       prev = audio_map.get(lang)
                       if not prev or br > prev[1]:
                           audio_map[lang] = (s["index"], br)
 
+              target_langs = ordered_langs if keep_all_langs else selected_langs
               cmd = [
                   "ffmpeg", "-y", "-i", in_file,
                   "-map", f"0:{video_idx}",
@@ -257,7 +262,7 @@ jobs:
                   "-vf", "scale=-2:'min(ih,540)'", "-pix_fmt", "yuv420p",
               ]
               out_a = 0
-              for lang in selected_langs:
+              for lang in target_langs:
                   if lang in audio_map:
                       idx, br = audio_map[lang]
                       target_kbps = max(64, min(196, (br // 1000) if br > 0 else 128))
