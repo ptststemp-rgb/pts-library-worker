@@ -1,0 +1,58 @@
+name: PTS Library Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      correlation_id:
+        description: 'Opaque correlation identifier'
+        required: true
+        type: string
+      job_id:
+        description: 'Job UUID'
+        required: true
+        type: string
+      attempt_id:
+        description: 'Attempt UUID'
+        required: true
+        type: string
+      generation:
+        description: 'Attempt generation'
+        required: true
+        type: string
+      control_url:
+        description: 'PTS Library HTTPS control endpoint'
+        required: true
+        type: string
+      grant_token:
+        description: 'Short-lived job/attempt/generation grant'
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg curl jq python3
+      - name: Execute PTS worker pipeline
+        env:
+          CORRELATION_ID: ${{ inputs.correlation_id }}
+          JOB_ID: ${{ inputs.job_id }}
+          ATTEMPT_ID: ${{ inputs.attempt_id }}
+          GENERATION: ${{ inputs.generation }}
+          CONTROL_URL: ${{ inputs.control_url }}
+          GRANT_TOKEN: ${{ inputs.grant_token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -X POST "${CONTROL_URL}/api/worker/grant/exchange" \
+            -H "Content-Type: application/json" \
+            -d "{\"jobId\":\"${JOB_ID}\",\"attemptId\":\"${ATTEMPT_ID}\",\"generation\":${GENERATION},\"grantToken\":\"${GRANT_TOKEN}\"}" \
+            -o /tmp/grant.json
+          echo "Grant acquired for job ${JOB_ID}"
