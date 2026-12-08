@@ -32,7 +32,7 @@ permissions:
 jobs:
   process:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 350
     steps:
       - name: Execute PTS worker pipeline
         env:
@@ -43,7 +43,7 @@ jobs:
           CONTROL_URL: ${{ inputs.control_url }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, re, struct, subprocess, sys, time, urllib.request, urllib.parse, zlib
+          import concurrent.futures, hashlib, json, os, random, re, struct, subprocess, sys, threading, time, urllib.request, urllib.parse, zlib
 
           CONTROL_URL = os.environ["CONTROL_URL"].rstrip("/")
           JOB_ID = os.environ["JOB_ID"]
@@ -101,6 +101,189 @@ jobs:
               except Exception as e:
                   print(f"fail report error: {e}", file=sys.stderr)
 
+          # === PTS_DOWNLOAD_HELPERS_BEGIN ===
+          WORKER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/2.0"
+          DOWNLOAD_CONNECTIONS = 8
+          DOWNLOAD_CHUNK_BYTES = 16 * 1024 * 1024
+          DOWNLOAD_ATTEMPTS = 5
+
+          def _range_bytes(url, start, end, timeout=180, attempts=DOWNLOAD_ATTEMPTS):
+              expected = end - start + 1
+              last_error = None
+              for attempt in range(attempts):
+                  try:
+                      req = urllib.request.Request(
+                          url,
+                          headers={"Range": f"bytes={start}-{end}", "User-Agent": WORKER_UA},
+                      )
+                      with urllib.request.urlopen(req, timeout=timeout) as resp:
+                          status = getattr(resp, "status", None)
+                          if status != 206:
+                              raise RuntimeError(f"Range request returned HTTP {status}; expected 206")
+                          payload = resp.read()
+                      if len(payload) != expected:
+                          raise RuntimeError(f"Range read returned {len(payload)} of {expected} bytes")
+                      return payload
+                  except Exception as exc:
+                      last_error = exc
+                      if attempt < attempts - 1:
+                          delay = min(20.0, 1.5 * (2 ** attempt)) + random.random()
+                          print(f"range retry {attempt + 1}/{attempts - 1} at {start}-{end}: {exc}", file=sys.stderr)
+                          time.sleep(delay)
+              raise RuntimeError(f"Range request {start}-{end} failed after {attempts} attempts: {last_error}")
+
+          def _probe_remote_size(url):
+              try:
+                  req = urllib.request.Request(
+                      url, headers={"Range": "bytes=0-0", "User-Agent": WORKER_UA}
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      status = getattr(resp, "status", None)
+                      content_range = resp.headers.get("Content-Range") or ""
+                      length = (resp.headers.get("Content-Length") or "").strip()
+                      resp.read(1)
+                  if status == 206 and "/" in content_range:
+                      tail = content_range.rsplit("/", 1)[1].strip()
+                      if tail.isdigit() and int(tail) > 0:
+                          return int(tail), True
+                  if status == 200 and length.isdigit() and int(length) > 0:
+                      return int(length), False
+              except Exception as exc:
+                  print(f"range probe warning: {exc}", file=sys.stderr)
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": WORKER_UA}, method="HEAD")
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      length = (resp.headers.get("Content-Length") or "").strip()
+                      if length.isdigit() and int(length) > 0:
+                          return int(length), False
+              except Exception:
+                  pass
+              return None, False
+
+          def _progress_reporter(stage, total_bytes):
+              state = {"start": time.time(), "last": 0.0}
+
+              def update(done, force=False):
+                  now = time.time()
+                  if not force and now - state["last"] < 1.0:
+                      return
+                  state["last"] = now
+                  elapsed = max(now - state["start"], 0.1)
+                  bps = done / elapsed
+                  speed = f"{bps / 1048576:.1f} MB/s" if bps >= 1048576 else f"{bps / 1024:.0f} KB/s"
+                  pct = min(99.0, round(done * 100 / max(total_bytes, 1), 1))
+                  eta = int((total_bytes - done) / bps) if total_bytes > done and bps > 0 else None
+                  report(stage, pct, eta, speed)
+
+              return update
+
+          def _parallel_download(url, dest_path, remote_start, total_bytes, stage, label):
+              if total_bytes <= 0:
+                  raise RuntimeError(f"{label}: zero-byte download")
+              connections = max(1, DOWNLOAD_CONNECTIONS)
+              chunk_bytes = max(
+                  1024 * 1024,
+                  min(DOWNLOAD_CHUNK_BYTES, (total_bytes + connections - 1) // connections),
+              )
+              ranges = [
+                  (offset, min(offset + chunk_bytes, total_bytes))
+                  for offset in range(0, total_bytes, chunk_bytes)
+              ]
+              progress = _progress_reporter(stage, total_bytes)
+              progress(0, force=True)
+              fd = os.open(dest_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+              state = {"done": 0}
+              lock = threading.Lock()
+
+              def fetch(start, end):
+                  payload = _range_bytes(url, remote_start + start, remote_start + end - 1)
+                  view = memoryview(payload)
+                  written = 0
+                  while written < len(payload):
+                      count = os.pwrite(fd, view[written:], start + written)
+                      if count <= 0:
+                          raise RuntimeError(f"{label}: short write at offset {start + written}")
+                      written += count
+                  with lock:
+                      state["done"] += len(payload)
+
+              try:
+                  os.ftruncate(fd, total_bytes)
+                  with concurrent.futures.ThreadPoolExecutor(
+                      max_workers=min(connections, len(ranges))
+                  ) as pool:
+                      futures = [pool.submit(fetch, start, end) for start, end in ranges]
+                      pending = set(futures)
+                      while pending:
+                          _, pending = concurrent.futures.wait(pending, timeout=0.5)
+                          progress(state["done"])
+                      for future in futures:
+                          future.result()
+                  if state["done"] != total_bytes:
+                      raise RuntimeError(f"{label}: downloaded {state['done']} of {total_bytes} bytes")
+                  progress(total_bytes, force=True)
+              finally:
+                  os.close(fd)
+
+          def _stream_download(url, dest_path, remote_start, total_bytes, stage, label, attempts=4):
+              progress = _progress_reporter(stage, total_bytes or 0)
+              progress(0, force=True)
+              have = 0
+              for attempt in range(attempts):
+                  have = os.path.getsize(dest_path) if os.path.exists(dest_path) else 0
+                  if total_bytes and have >= total_bytes:
+                      break
+                  headers = {"User-Agent": WORKER_UA}
+                  if total_bytes:
+                      headers["Range"] = f"bytes={remote_start + have}-{remote_start + total_bytes - 1}"
+                  try:
+                      req = urllib.request.Request(url, headers=headers)
+                      with urllib.request.urlopen(req, timeout=300) as resp:
+                          status = getattr(resp, "status", None)
+                          if total_bytes and have > 0 and status != 206:
+                              raise RuntimeError(f"Resume returned HTTP {status}; expected 206")
+                          with open(dest_path, "ab" if have > 0 else "wb") as handle:
+                              while True:
+                                  chunk = resp.read(262144)
+                                  if not chunk:
+                                      break
+                                  handle.write(chunk)
+                                  have += len(chunk)
+                                  progress(have)
+                      if not total_bytes or have >= total_bytes:
+                          break
+                      raise RuntimeError(f"stream ended at {have} of {total_bytes} bytes")
+                  except Exception as exc:
+                      if attempt == attempts - 1:
+                          raise RuntimeError(f"{label}: download failed at {have} bytes: {exc}")
+                      print(f"stream retry {attempt + 1}/{attempts - 1} at {have} bytes: {exc}", file=sys.stderr)
+                      time.sleep(min(20.0, 2 ** attempt) + random.random())
+              progress(have, force=True)
+              return have
+
+          def _crc32_file(file_path):
+              value = 0
+              with open(file_path, "rb") as handle:
+                  while True:
+                      block = handle.read(4 * 1024 * 1024)
+                      if not block:
+                          break
+                      value = zlib.crc32(block, value)
+              return value & 0xFFFFFFFF
+
+          def _inflate_zip_entry(comp_path, out_path):
+              with open(comp_path, "rb") as src, open(out_path, "wb") as dst:
+                  inflater = zlib.decompressobj(-zlib.MAX_WBITS)
+                  while True:
+                      chunk = src.read(4 * 1024 * 1024)
+                      if not chunk:
+                          break
+                      dst.write(inflater.decompress(chunk))
+                  dst.write(inflater.flush())
+                  if not inflater.eof:
+                      raise RuntimeError("Truncated deflate stream in ZIP entry")
+          # === PTS_DOWNLOAD_HELPERS_END ===
+
           def run_pipeline():
               global GRANT_TOKEN
               audience = CONTROL_URL + "/worker/" + os.environ["CORRELATION_ID"]
@@ -147,6 +330,8 @@ jobs:
                   report("zip_extraction", 0, None, "Connecting...")
                   lho = int(ze["localHeaderOffset"])
                   comp_size = int(ze["compressedSize"])
+                  uncomp_size = int(ze.get("uncompressedSize") or 0)
+                  expected_crc = int(ze.get("crc32") or 0) & 0xFFFFFFFF
                   method = int(ze["compressionMethod"])
                   if comp_size <= 0:
                       raise RuntimeError("ZIP entry has zero compressed bytes")
@@ -154,9 +339,9 @@ jobs:
                       raise RuntimeError(f"Unsupported ZIP compression method: {method}")
                   head_req = urllib.request.Request(
                       src_url,
-                      headers={"Range": f"bytes={lho}-{lho+29}", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
+                      headers={"Range": f"bytes={lho}-{lho+29}", "User-Agent": WORKER_UA}
                   )
-                  with urllib.request.urlopen(head_req, timeout=30) as r:
+                  with urllib.request.urlopen(head_req, timeout=60) as r:
                       if getattr(r, "status", None) != 206:
                           raise RuntimeError(f"Remote server ignored HTTP Range request (HTTP {getattr(r, 'status', '?')}; expected 206 Partial Content)")
                       lh = r.read(30)
@@ -164,70 +349,44 @@ jobs:
                       raise RuntimeError("Invalid ZIP local file header signature")
                   fn_len, ex_len = struct.unpack("<HH", lh[26:30])
                   data_start = lho + 30 + fn_len + ex_len
-                  data_end = data_start + comp_size - 1
-                  data_req = urllib.request.Request(
-                      src_url,
-                      headers={"Range": f"bytes={data_start}-{data_end}", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
-                  )
-                  decomp = zlib.decompressobj(-zlib.MAX_WBITS) if method == 8 else None
-                  done_b = 0
-                  t0 = time.time()
-                  last_rep = t0
-                  last_spd = "—"
-                  with urllib.request.urlopen(data_req, timeout=300) as r, open(in_file, "wb") as f:
-                      if getattr(r, "status", None) != 206:
-                          raise RuntimeError(f"Remote server ignored HTTP Range request for entry stream (HTTP {getattr(r, 'status', '?')}; expected 206 Partial Content)")
-                      while done_b < comp_size:
-                          chunk = r.read(min(262144, comp_size - done_b))
-                          if not chunk:
-                              break
-                          f.write(decomp.decompress(chunk) if decomp else chunk)
-                          done_b += len(chunk)
-                          now = time.time()
-                          if now - last_rep >= 1.0 or (done_b > 0 and last_rep == t0):
-                              dt = max(now - t0, 0.1)
-                              bps = done_b / dt
-                              spd = f"{bps/1048576:.1f} MB/s" if bps >= 1048576 else f"{bps/1024:.0f} KB/s"
-                              last_spd = spd
-                              pct = min(99, round(done_b * 100 / max(comp_size, 1), 1))
-                              eta = int((comp_size - done_b) / bps) if comp_size > done_b and bps > 0 else None
-                              report("zip_extraction", pct, eta, spd)
-                              last_rep = now
-                      if decomp:
-                          f.write(decomp.flush())
-                  if done_b < comp_size:
-                      raise RuntimeError(f"Truncated ZIP entry byte-range stream ({done_b}/{comp_size} bytes)")
-                  report("zip_extraction", 100, 0, last_spd)
+                  comp_path = "/tmp/entry.bin"
+                  _parallel_download(src_url, comp_path, data_start, comp_size, "zip_extraction", "zip entry")
+                  if method == 8:
+                      _inflate_zip_entry(comp_path, in_file)
+                  else:
+                      os.replace(comp_path, in_file)
+                  try:
+                      os.unlink(comp_path)
+                  except FileNotFoundError:
+                      pass
+                  actual_size = os.path.getsize(in_file)
+                  if uncomp_size and actual_size != uncomp_size:
+                      raise RuntimeError(f"ZIP entry size mismatch ({actual_size} of {uncomp_size} bytes)")
+                  if expected_crc and _crc32_file(in_file) != expected_crc:
+                      raise RuntimeError("ZIP entry CRC32 mismatch after download")
+                  report("zip_extraction", 100, 0, None)
                   time.sleep(0.5)
               else:
                   report("downloading", 0, None, "Connecting...")
-                  t0 = time.time()
-                  last_rep = t0
-                  done_b = 0
-                  last_spd = "—"
-                  req = urllib.request.Request(
-                      src_url,
-                      headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PTS-Worker/1.0"}
-                  )
-                  with urllib.request.urlopen(req, timeout=300) as r, open(in_file, "wb") as f:
-                      total_b = int(r.headers.get("Content-Length") or 0)
-                      while True:
-                          chunk = r.read(262144)
-                          if not chunk:
-                              break
-                          f.write(chunk)
-                          done_b += len(chunk)
-                          now = time.time()
-                          if now - last_rep >= 1.0 or (done_b > 0 and last_rep == t0):
-                              dt = max(now - t0, 0.1)
-                              bps = done_b / dt
-                              spd = f"{bps/1048576:.1f} MB/s" if bps >= 1048576 else f"{bps/1024:.0f} KB/s"
-                              last_spd = spd
-                              pct = min(99, round(done_b * 100 / total_b, 1)) if total_b > 0 else 0
-                              eta = int((total_b - done_b) / bps) if total_b > done_b and bps > 0 else None
-                              report("downloading", pct, eta, spd)
-                              last_rep = now
-                  report("downloading", 100, 0, last_spd)
+                  total_b, ranged = _probe_remote_size(src_url)
+                  if not total_b:
+                      raise RuntimeError("Could not determine source size (server did not report Content-Length or Content-Range)")
+                  if ranged:
+                      try:
+                          _parallel_download(src_url, in_file, 0, total_b, "downloading", "source")
+                      except Exception as exc:
+                          print(f"parallel download failed, retrying as a single stream: {exc}", file=sys.stderr)
+                          try:
+                              os.unlink(in_file)
+                          except FileNotFoundError:
+                              pass
+                          _stream_download(src_url, in_file, 0, total_b, "downloading", "source")
+                  else:
+                      _stream_download(src_url, in_file, 0, total_b, "downloading", "source")
+                  actual_size = os.path.getsize(in_file)
+                  if actual_size != total_b:
+                      raise RuntimeError(f"Source download size mismatch ({actual_size} of {total_b} bytes)")
+                  report("downloading", 100, 0, None)
                   time.sleep(0.5)
 
               report("analyzing", 20, None, "Probing streams...")
