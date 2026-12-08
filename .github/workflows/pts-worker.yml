@@ -24,10 +24,6 @@ on:
         description: 'PTS Library HTTPS control endpoint'
         required: true
         type: string
-      grant_token:
-        description: 'Short-lived job/attempt/generation grant'
-        required: true
-        type: string
 
 permissions:
   id-token: write
@@ -45,16 +41,15 @@ jobs:
           ATTEMPT_ID: ${{ inputs.attempt_id }}
           GENERATION: ${{ inputs.generation }}
           CONTROL_URL: ${{ inputs.control_url }}
-          GRANT_TOKEN: ${{ inputs.grant_token }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, re, struct, subprocess, sys, time, urllib.request, zlib
+          import hashlib, json, os, re, struct, subprocess, sys, time, urllib.request, urllib.parse, zlib
 
           CONTROL_URL = os.environ["CONTROL_URL"].rstrip("/")
           JOB_ID = os.environ["JOB_ID"]
           ATTEMPT_ID = os.environ["ATTEMPT_ID"]
           GENERATION = int(os.environ["GENERATION"])
-          GRANT_TOKEN = os.environ["GRANT_TOKEN"]
+          GRANT_TOKEN = None
           _RAW_RUN_ID = os.environ.get("GITHUB_RUN_ID", "").strip()
           GITHUB_RUN_ID = int(_RAW_RUN_ID) if _RAW_RUN_ID.isdigit() else None
           seq = 0
@@ -107,13 +102,13 @@ jobs:
                   print(f"fail report error: {e}", file=sys.stderr)
 
           def run_pipeline():
-              # 1. Report dependency installation progress and install packages
-              report("installing_deps", 10, None, "Connecting runner...")
-              report("installing_deps", 30, None, "Updating package index...")
-              subprocess.run(["sudo", "apt-get", "update", "-qq"], check=True)
-              report("installing_deps", 60, None, "Installing ffmpeg & tools...")
-              subprocess.run(["sudo", "apt-get", "install", "-y", "-qq", "ffmpeg", "curl", "jq"], check=True)
-              report("installing_deps", 100, None, "Dependencies ready")
+              global GRANT_TOKEN
+              audience = CONTROL_URL + "/worker/" + os.environ["CORRELATION_ID"]
+              oidc_req = urllib.request.Request(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] +
+                  "&audience=" + urllib.parse.quote(audience, safe=""),
+                  headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+              with urllib.request.urlopen(oidc_req, timeout=20) as resp:
+                  identity = json.load(resp)["value"]
 
               grant_req = urllib.request.Request(
                   f"{CONTROL_URL}/api/worker/grant/exchange",
@@ -121,7 +116,7 @@ jobs:
                       "jobId": JOB_ID,
                       "attemptId": ATTEMPT_ID,
                       "generation": GENERATION,
-                      "grantToken": GRANT_TOKEN,
+                      "identity": identity,
                       "githubRunId": GITHUB_RUN_ID,
                   }).encode(),
                   headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
@@ -134,6 +129,13 @@ jobs:
                       raise RuntimeError(f"Grant exchange returned non-JSON ({ct})")
                   grant = json.loads(raw)
 
+              GRANT_TOKEN = grant["grantToken"]
+              print("::add-mask::" + GRANT_TOKEN, flush=True)
+              report("installing_deps", 30, None, "Updating package index...")
+              subprocess.run(["sudo", "apt-get", "update", "-qq"], check=True)
+              report("installing_deps", 60, None, "Installing ffmpeg & tools...")
+              subprocess.run(["sudo", "apt-get", "install", "-y", "-qq", "ffmpeg", "curl", "jq"], check=True)
+              report("installing_deps", 100, None, "Dependencies ready")
               src_url = grant["sourceUrl"]
               src_kind = grant["sourceKind"]
               selected_langs = [s.lower() for s in grant.get("selectedLanguages") or []]
