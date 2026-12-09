@@ -43,7 +43,7 @@ jobs:
           CONTROL_URL: ${{ inputs.control_url }}
         run: |
           python3 - <<'PY'
-          import concurrent.futures, hashlib, json, os, random, re, struct, subprocess, sys, threading, time, urllib.request, urllib.parse, zlib
+          import concurrent.futures, hashlib, json, os, random, re, struct, subprocess, sys, threading, time, urllib.request, urllib.parse, urllib.error, zlib
 
           CONTROL_URL = os.environ["CONTROL_URL"].rstrip("/")
           JOB_ID = os.environ["JOB_ID"]
@@ -176,6 +176,86 @@ jobs:
                   report(stage, pct, eta, speed)
 
               return update
+
+          def _upload_json(endpoint, payload, timeout=30):
+              body = dict(payload, jobId=JOB_ID, attemptId=ATTEMPT_ID, generation=GENERATION, grantToken=GRANT_TOKEN)
+              req = urllib.request.Request(CONTROL_URL + endpoint, data=json.dumps(body).encode(),
+                                           headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"})
+              with urllib.request.urlopen(req, timeout=timeout) as response:
+                  return json.load(response)
+
+          def _send_blomp_part(upload_id, number, offset, data, total):
+              part = {"uploadId": upload_id, "partNumber": number}
+              signed_url = _upload_json("/api/worker/blomp/multipart/part-url", part)["uploadUrl"]
+              req = urllib.request.Request(signed_url, data=data, method="PUT", headers={"Content-Type": "application/octet-stream"})
+              with urllib.request.urlopen(req, timeout=300) as response:
+                  etag = response.headers.get("ETag")
+              if not etag:
+                  raise RuntimeError(f"No ETag for Blomp part {number}")
+              _upload_json("/api/worker/blomp/multipart/part-ack", dict(part, etag=etag, sizeBytes=len(data)))
+              return etag
+
+          def _send_vps_chunk(number, offset, data, total):
+              req = urllib.request.Request(f"{CONTROL_URL}/api/worker/upload/{JOB_ID}/{ATTEMPT_ID}/chunk", data=data,
+                  headers={"Content-Type": "application/octet-stream", "User-Agent": "PTS-Worker/1.0",
+                           "x-pts-grant": GRANT_TOKEN, "x-pts-generation": str(GENERATION),
+                           "x-pts-offset": str(offset), "x-pts-total": str(total)})
+              with urllib.request.urlopen(req, timeout=180) as response:
+                  ack = json.load(response)
+              if ack.get("receivedBytes") != offset + len(data):
+                  raise RuntimeError(f"Invalid VPS acknowledgement at {offset}")
+
+          def _parallel_upload(filename, total, part_size, connections, stage, send, completed=None):
+              count = (total + part_size - 1) // part_size
+              if count < 1:
+                  raise ValueError("Empty upload")
+              completed = completed or {}
+              update = _progress_reporter(stage, total)
+              results = []
+              done_bytes = 0
+              with open(filename, "rb") as source:
+                  def upload(number):
+                      offset = (number - 1) * part_size
+                      length = min(part_size, total - offset)
+                      saved = completed.get(number)
+                      if saved and saved.get("etag") and saved.get("sizeBytes") == length:
+                          return number, length, saved["etag"]
+                      data = os.pread(source.fileno(), length, offset)
+                      if len(data) != length:
+                          raise RuntimeError(f"Short source read for part {number}")
+                      busy_until = time.monotonic() + 300
+                      failures = 0
+                      while True:
+                          try:
+                              return number, length, send(number, offset, data, total)
+                          except urllib.error.HTTPError as err:
+                              if err.code == 429 and time.monotonic() < busy_until:
+                                  delay = err.headers.get("Retry-After", "1")
+                                  time.sleep(min(15, max(1, int(delay) if delay.isdigit() else 1)) + random.random())
+                                  continue
+                              if err.code not in (408, 500, 502, 503, 504):
+                                  raise
+                              failures += 1
+                              if failures >= 5:
+                                  raise
+                          except (OSError, ValueError, RuntimeError):
+                              failures += 1
+                              if failures >= 5:
+                                  raise
+                          time.sleep(min(10, 2 ** (failures - 1)) + random.random())
+
+                  pool = concurrent.futures.ThreadPoolExecutor(max_workers=connections)
+                  try:
+                      futures = [pool.submit(upload, number) for number in range(1, count + 1)]
+                      for future in concurrent.futures.as_completed(futures):
+                          number, length, etag = future.result()
+                          if etag:
+                              results.append({"partNumber": number, "sizeBytes": length, "etag": etag})
+                          done_bytes += length
+                          update(done_bytes, force=(done_bytes == total))
+                  finally:
+                      pool.shutdown(wait=True, cancel_futures=True)
+              return sorted(results, key=lambda part: part["partNumber"])
 
           def _parallel_download(url, dest_path, remote_start, total_bytes, stage, label):
               if total_bytes <= 0:
@@ -546,7 +626,7 @@ jobs:
 
               if blomp_decision.get("shouldUpload"):
                   blomp_slot = blomp_decision.get("blompSlot")
-                  report("uploading_blomp", 10, None, "Starting multipart Blomp upload...")
+                  report("uploading_blomp", 0, None, "Starting multipart Blomp upload...")
                   try:
                       start_req = urllib.request.Request(
                           f"{CONTROL_URL}/api/worker/blomp/multipart/start",
@@ -571,80 +651,9 @@ jobs:
                           int(p["partNumber"]): p
                           for p in (mp_session.get("completedParts") or [])
                       }
-                      total_parts = max(1, (total_out + part_size - 1) // part_size)
-                      parts_payload = []
-
-                      with open(out_file, "rb") as bf:
-                          for pnum in range(1, total_parts + 1):
-                              offset = (pnum - 1) * part_size
-                              chunk_len = min(part_size, max(0, total_out - offset))
-                              bf.seek(offset)
-                              part_bytes = bf.read(chunk_len)
-                              existing_part = completed_map.get(pnum)
-                              if existing_part and int(existing_part.get("sizeBytes") or 0) == len(part_bytes) and existing_part.get("etag"):
-                                  parts_payload.append({
-                                      "partNumber": pnum,
-                                      "etag": existing_part["etag"],
-                                      "sizeBytes": len(part_bytes),
-                                  })
-                              else:
-                                  part_etag = None
-                                  for attempt in range(3):
-                                      url_req = urllib.request.Request(
-                                          f"{CONTROL_URL}/api/worker/blomp/multipart/part-url",
-                                          data=json.dumps({
-                                              "jobId": JOB_ID,
-                                              "attemptId": ATTEMPT_ID,
-                                              "generation": GENERATION,
-                                              "grantToken": GRANT_TOKEN,
-                                              "uploadId": blomp_upload_id,
-                                              "partNumber": pnum,
-                                          }).encode(),
-                                          headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
-                                          method="POST",
-                                      )
-                                      try:
-                                          with urllib.request.urlopen(url_req, timeout=30) as u_resp:
-                                              signed_url = json.loads(u_resp.read().decode("utf-8", errors="replace"))["uploadUrl"]
-                                          put_req = urllib.request.Request(
-                                              signed_url,
-                                              data=part_bytes,
-                                              headers={"Content-Type": "application/octet-stream"},
-                                              method="PUT",
-                                          )
-                                          with urllib.request.urlopen(put_req, timeout=300) as p_resp:
-                                              part_etag = p_resp.headers.get("ETag") or p_resp.headers.get("etag")
-                                          if not part_etag:
-                                              raise RuntimeError(f"Missing ETag for Blomp part {pnum}")
-                                          ack_req = urllib.request.Request(
-                                              f"{CONTROL_URL}/api/worker/blomp/multipart/part-ack",
-                                              data=json.dumps({
-                                                  "jobId": JOB_ID,
-                                                  "attemptId": ATTEMPT_ID,
-                                                  "generation": GENERATION,
-                                                  "grantToken": GRANT_TOKEN,
-                                                  "uploadId": blomp_upload_id,
-                                                  "partNumber": pnum,
-                                                  "etag": part_etag,
-                                                  "sizeBytes": len(part_bytes),
-                                              }).encode(),
-                                              headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
-                                              method="POST",
-                                          )
-                                          with urllib.request.urlopen(ack_req, timeout=30):
-                                              pass
-                                          break
-                                      except Exception as pe:
-                                          if attempt == 2:
-                                              raise pe
-                                          time.sleep(2 ** attempt)
-                                  parts_payload.append({
-                                      "partNumber": pnum,
-                                      "etag": part_etag,
-                                      "sizeBytes": len(part_bytes),
-                                  })
-                              pct = min(95, round(pnum * 90 / total_parts, 1) + 5)
-                              report("uploading_blomp", pct, None, f"Uploaded part {pnum}/{total_parts}")
+                      def send_blomp(number, offset, data, total):
+                          return _send_blomp_part(blomp_upload_id, number, offset, data, total)
+                      parts_payload = _parallel_upload(out_file, total_out, part_size, 4, "uploading_blomp", send_blomp, completed_map)
 
                       comp_req = urllib.request.Request(
                           f"{CONTROL_URL}/api/worker/blomp/multipart/complete",
@@ -661,7 +670,7 @@ jobs:
                           headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
                           method="POST",
                       )
-                      with urllib.request.urlopen(comp_req, timeout=300) as c_resp:
+                      with urllib.request.urlopen(comp_req, timeout=1200) as c_resp:
                           comp_json = json.loads(c_resp.read().decode("utf-8", errors="replace"))
                           if comp_json.get("verified") is True:
                               blomp_uploaded = True
@@ -670,46 +679,9 @@ jobs:
                       print(f"Blomp multipart warning: {str(b_err)[:300]}", file=sys.stderr)
 
               report("transferring_vps", 0, None, "Preparing transfer...")
-              CHUNK_SIZE = 12 * 1024 * 1024  # 12 MB chunks stay safely below Cloud Run 32 MB limit
-              t_up = time.time()
-              sent_b = 0
-              with open(out_file, "rb") as f:
-                  offset = 0
-                  while offset < total_out:
-                      chunk = f.read(CHUNK_SIZE)
-                      if not chunk:
-                          break
-                      for attempt in range(3):
-                          c_req = urllib.request.Request(
-                              f"{CONTROL_URL}/api/worker/upload/{JOB_ID}/{ATTEMPT_ID}/chunk",
-                              data=chunk,
-                              headers={
-                                  "Content-Type": "application/octet-stream",
-                                  "User-Agent": "PTS-Worker/1.0",
-                                  "x-pts-grant": GRANT_TOKEN,
-                                  "x-pts-generation": str(GENERATION),
-                                  "x-pts-offset": str(offset),
-                                  "x-pts-total": str(total_out),
-                              },
-                              method="POST",
-                          )
-                          try:
-                              with urllib.request.urlopen(c_req, timeout=180) as resp:
-                                  if resp.status >= 400:
-                                      raise RuntimeError(f"Chunk upload rejected: HTTP {resp.status}")
-                              break
-                          except Exception as ce:
-                              if attempt == 2:
-                                  raise RuntimeError(f"VPS chunk upload failed at offset {offset}: {ce}")
-                              time.sleep(2 ** attempt)
-                      offset += len(chunk)
-                      sent_b = offset
-                      dt = max(time.time() - t_up, 0.1)
-                      bps = sent_b / dt
-                      spd = f"{bps/1048576:.1f} MB/s" if bps >= 1048576 else f"{bps/1024:.0f} KB/s"
-                      pct = min(98, round(sent_b * 100 / max(total_out, 1), 1))
-                      eta = int((total_out - sent_b) / bps) if total_out > sent_b and bps > 0 else 0
-                      report("transferring_vps", pct, eta, spd)
+              # Older control servers only admit one chunk per attempt.
+              vps_connections = max(1, min(3, int(grant.get("vpsUploadConnections", 1))))
+              _parallel_upload(out_file, total_out, 8 * 1024 * 1024, vps_connections, "transferring_vps", _send_vps_chunk)
 
               commit_req = urllib.request.Request(
                   f"{CONTROL_URL}/api/worker/upload/{JOB_ID}/{ATTEMPT_ID}/commit",
@@ -725,7 +697,7 @@ jobs:
                   headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
                   method="POST",
               )
-              with urllib.request.urlopen(commit_req, timeout=120) as resp:
+              with urllib.request.urlopen(commit_req, timeout=1200) as resp:
                   if resp.status >= 400:
                       raise RuntimeError(f"VPS commit rejected: HTTP {resp.status}")
               print("Completed job", JOB_ID)
