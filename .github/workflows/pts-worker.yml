@@ -534,14 +534,18 @@ jobs:
 
               cmd += ["-sn", "-dn", "-map_chapters", "-1", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", out_file]
               report("encoding", 0, None, "Starting encoder...")
-              proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
               t_enc_start = time.time()
               last_rep = t_enc_start
               cur_us = 0
               cur_speed = None
               speed_mult = 0.0
+              output_tail = []
               for line in proc.stdout:
                   line = line.strip()
+                  output_tail.append(line)
+                  if len(output_tail) > 60:
+                      output_tail.pop(0)
                   if line.startswith("out_time_us="):
                       try: cur_us = int(line.split("=", 1)[1])
                       except ValueError: pass
@@ -567,7 +571,8 @@ jobs:
                       last_rep = time.time()
               rc = proc.wait()
               if rc != 0:
-                  raise RuntimeError(proc.stderr.read()[-400:])
+                  raise RuntimeError(("
+".join(output_tail))[-400:])
               report("encoding", 100, 0, cur_speed)
               report("verifying", 50, None, "Validating 540p publish gates...")
 
