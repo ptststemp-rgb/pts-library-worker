@@ -571,8 +571,7 @@ jobs:
                       last_rep = time.time()
               rc = proc.wait()
               if rc != 0:
-                  raise RuntimeError(("
-".join(output_tail))[-400:])
+                  raise RuntimeError(("\n".join(output_tail))[-400:])
               report("encoding", 100, 0, cur_speed)
               report("verifying", 50, None, "Validating 540p publish gates...")
 
