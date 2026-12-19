@@ -403,7 +403,7 @@ jobs:
               src_kind = grant["sourceKind"]
               selected_langs = [s.lower() for s in grant.get("selectedLanguages") or []]
               in_file = "/tmp/input.bin"
-              out_file = "/tmp/output.mp4"
+              out_file = "/tmp/media.mp4"
 
               if src_kind == "zip_entry" and grant.get("zipEntry"):
                   ze = grant["zipEntry"]
@@ -532,7 +532,10 @@ jobs:
               if keep_all_langs and len(all_audio_streams) > 0 and out_a == 0:
                   raise RuntimeError("Audio streams were detected in source but none were mapped")
 
-              cmd += ["-sn", "-dn", "-map_chapters", "-1", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", out_file]
+              cmd += ["-sn", "-dn", "-map_chapters", "-1", "-progress", "pipe:1", "-nostats",
+                      "-f", "hls", "-hls_time", "6", "-hls_segment_type", "fmp4",
+                      "-hls_playlist_type", "vod", "-hls_flags", "single_file",
+                      "-hls_segment_filename", out_file, "/tmp/index.m3u8"]
               report("encoding", 0, None, "Starting encoder...")
               proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
               t_enc_start = time.time()
@@ -572,6 +575,14 @@ jobs:
               rc = proc.wait()
               if rc != 0:
                   raise RuntimeError(("\n".join(output_tail))[-400:])
+              with open("/tmp/index.m3u8", "rb") as playlist_file:
+                  playlist = playlist_file.read()
+              if b"#EXT-X-BYTERANGE:" not in playlist or not playlist.rstrip().endswith(b"#EXT-X-ENDLIST"):
+                  raise RuntimeError("HLS packaging incomplete")
+              with open(out_file, "ab") as packaged:
+                  packaged.write(struct.pack(">I4s", len(playlist)+20, b"free"))
+                  packaged.write(playlist)
+                  packaged.write(struct.pack(">I8s", len(playlist), b"PTSHLS01"))
               report("encoding", 100, 0, cur_speed)
               report("verifying", 50, None, "Validating 540p publish gates...")
 
