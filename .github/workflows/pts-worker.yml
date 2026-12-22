@@ -639,7 +639,9 @@ jobs:
                   print(f"Blomp live check warning: {b_err}", file=sys.stderr)
                   blomp_decision = {"shouldUpload": False}
 
-              if blomp_decision.get("shouldUpload"):
+              if blomp_decision.get("transport") == "swift":
+                  print("Blomp Swift: verified VPS publication will queue the cloud copy")
+              elif blomp_decision.get("shouldUpload"):
                   blomp_slot = blomp_decision.get("blompSlot")
                   report("uploading_blomp", 0, None, "Starting multipart Blomp upload...")
                   try:
