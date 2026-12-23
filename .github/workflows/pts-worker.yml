@@ -107,10 +107,14 @@ jobs:
           DOWNLOAD_CHUNK_BYTES = 16 * 1024 * 1024
           DOWNLOAD_ATTEMPTS = 5
 
-          def _range_bytes(url, start, end, consume, timeout=15, attempts=DOWNLOAD_ATTEMPTS):
+          def _range_bytes(url, start, end, consume, throttle, timeout=15, attempts=DOWNLOAD_ATTEMPTS):
               last_error = None
-              for attempt in range(attempts):
+              attempt = busy = 0
+              while attempt < attempts:
                   try:
+                      pause = throttle["until"] - time.monotonic()
+                      if pause > 0:
+                          time.sleep(pause + random.random())
                       req = urllib.request.Request(
                           url,
                           headers={"Range": f"bytes={start}-{end}", "User-Agent": WORKER_UA},
@@ -130,16 +134,27 @@ jobs:
                               consume(start, block)
                               start += len(block)
                               elapsed = time.monotonic() - began
-                              if (attempt < 2 and start <= end and elapsed >= 8
+                              if (attempt < 2 and time.monotonic() > throttle["recover"] and start <= end and elapsed >= 8
                                       and start-initial < elapsed * 512 * 1024):
                                   raise TimeoutError("Slow connection")
                           return
                   except Exception as exc:
+                      if isinstance(exc, urllib.error.HTTPError) and exc.code == 429 and busy < 8:
+                          busy += 1
+                          retry = exc.headers.get("Retry-After", "")
+                          exc.close()
+                          delay = min(60, max(1, int(retry))) if retry.isdigit() else min(30, 2 ** busy)
+                          with throttle["lock"]:
+                              throttle["until"] = max(throttle["until"], time.monotonic()+delay)
+                              throttle["recover"] = throttle["until"] + 30
+                          print(f"Source throttled; backing off {delay}s", file=sys.stderr)
+                          continue
                       last_error = exc
                       if attempt < attempts - 1:
                           delay = (0 if isinstance(exc, TimeoutError) else 2 ** attempt) + random.random()
                           print(f"range retry {attempt + 1}/{attempts - 1} at {start}-{end}: {exc}", file=sys.stderr)
                           time.sleep(delay)
+                      attempt += 1
               raise RuntimeError(f"Range request {start}-{end} failed after {attempts} attempts: {last_error}")
 
           def _probe_remote_size(url):
@@ -285,6 +300,7 @@ jobs:
               fd = os.open(dest_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
               state = {"done": 0}
               lock = threading.Lock()
+              throttle = {"until": 0, "recover": 0, "lock": lock}
 
               def consume(offset, payload):
                   start = offset - remote_start
@@ -315,7 +331,7 @@ jobs:
                                   exhausted = True
                                   break
                               start, end = pair
-                              pending.add(pool.submit(_range_bytes, url, remote_start+start, remote_start+end-1, consume))
+                              pending.add(pool.submit(_range_bytes, url, remote_start+start, remote_start+end-1, consume, throttle))
                           if not pending:
                               break
                           ready, pending = concurrent.futures.wait(pending, timeout=0.5,
@@ -325,7 +341,10 @@ jobs:
                           done = state["done"]
                           progress(done)
                           now = time.monotonic()
-                          if now-last_sample >= 4:
+                          if now < throttle["recover"]:
+                              limit = min(2, connections)
+                              last_sample, last_done = now, done
+                          elif now-last_sample >= 4:
                               rate = (done-last_done)/(now-last_sample)
                               limit = min(connections, limit+2) if rate > 1048576 else max(2, limit-1)
                               last_sample, last_done = now, done
