@@ -107,8 +107,7 @@ jobs:
           DOWNLOAD_CHUNK_BYTES = 16 * 1024 * 1024
           DOWNLOAD_ATTEMPTS = 5
 
-          def _range_bytes(url, start, end, timeout=180, attempts=DOWNLOAD_ATTEMPTS):
-              expected = end - start + 1
+          def _range_bytes(url, start, end, consume, timeout=15, attempts=DOWNLOAD_ATTEMPTS):
               last_error = None
               for attempt in range(attempts):
                   try:
@@ -120,14 +119,25 @@ jobs:
                           status = getattr(resp, "status", None)
                           if status != 206:
                               raise RuntimeError(f"Range request returned HTTP {status}; expected 206")
-                          payload = resp.read()
-                      if len(payload) != expected:
-                          raise RuntimeError(f"Range read returned {len(payload)} of {expected} bytes")
-                      return payload
+                          interval = resp.headers.get("Content-Range", "").partition("/")[0]
+                          if interval != f"bytes {start}-{end}":
+                              raise RuntimeError("Incorrect Content-Range")
+                          began, initial = time.monotonic(), start
+                          while start <= end:
+                              block = resp.read1(min(262144, end-start+1))
+                              if not block:
+                                  raise RuntimeError("Short range response")
+                              consume(start, block)
+                              start += len(block)
+                              elapsed = time.monotonic() - began
+                              if (attempt < 2 and start <= end and elapsed >= 8
+                                      and start-initial < elapsed * 512 * 1024):
+                                  raise TimeoutError("Slow connection")
+                          return
                   except Exception as exc:
                       last_error = exc
                       if attempt < attempts - 1:
-                          delay = min(20.0, 1.5 * (2 ** attempt)) + random.random()
+                          delay = (0 if isinstance(exc, TimeoutError) else 2 ** attempt) + random.random()
                           print(f"range retry {attempt + 1}/{attempts - 1} at {start}-{end}: {exc}", file=sys.stderr)
                           time.sleep(delay)
               raise RuntimeError(f"Range request {start}-{end} failed after {attempts} attempts: {last_error}")
@@ -161,15 +171,16 @@ jobs:
               return None, False
 
           def _progress_reporter(stage, total_bytes):
-              state = {"start": time.time(), "last": 0.0}
+              state = {"last": 0.0, "bytes": 0, "rate": None}
 
               def update(done, force=False):
-                  now = time.time()
+                  now = time.monotonic()
                   if not force and now - state["last"] < 1.0:
                       return
-                  state["last"] = now
-                  elapsed = max(now - state["start"], 0.1)
-                  bps = done / elapsed
+                  elapsed = max(now - state["last"], 0.1)
+                  rate = (done - state["bytes"]) / elapsed
+                  bps = rate if state["rate"] is None else 0.3 * rate + 0.7 * state["rate"]
+                  state.update(last=now, bytes=done, rate=bps if done else None)
                   speed = f"{bps / 1048576:.1f} MB/s" if bps >= 1048576 else f"{bps / 1024:.0f} KB/s"
                   pct = min(99.0, round(done * 100 / max(total_bytes, 1), 1))
                   eta = int((total_bytes - done) / bps) if total_bytes > done and bps > 0 else None
@@ -275,8 +286,8 @@ jobs:
               state = {"done": 0}
               lock = threading.Lock()
 
-              def fetch(start, end):
-                  payload = _range_bytes(url, remote_start + start, remote_start + end - 1)
+              def consume(offset, payload):
+                  start = offset - remote_start
                   view = memoryview(payload)
                   written = 0
                   while written < len(payload):
@@ -292,13 +303,32 @@ jobs:
                   with concurrent.futures.ThreadPoolExecutor(
                       max_workers=min(connections, len(ranges))
                   ) as pool:
-                      futures = [pool.submit(fetch, start, end) for start, end in ranges]
-                      pending = set(futures)
-                      while pending:
-                          _, pending = concurrent.futures.wait(pending, timeout=0.5)
-                          progress(state["done"])
-                      for future in futures:
-                          future.result()
+                      pending = set()
+                      remaining = iter(ranges)
+                      limit = min(4, connections)
+                      last_sample, last_done = time.monotonic(), 0
+                      exhausted = False
+                      while pending or not exhausted:
+                          while len(pending) < limit and not exhausted:
+                              pair = next(remaining, None)
+                              if pair is None:
+                                  exhausted = True
+                                  break
+                              start, end = pair
+                              pending.add(pool.submit(_range_bytes, url, remote_start+start, remote_start+end-1, consume))
+                          if not pending:
+                              break
+                          ready, pending = concurrent.futures.wait(pending, timeout=0.5,
+                              return_when=concurrent.futures.FIRST_COMPLETED)
+                          for future in ready:
+                              future.result()
+                          done = state["done"]
+                          progress(done)
+                          now = time.monotonic()
+                          if now-last_sample >= 4:
+                              rate = (done-last_done)/(now-last_sample)
+                              limit = min(connections, limit+2) if rate > 1048576 else max(2, limit-1)
+                              last_sample, last_done = now, done
                   if state["done"] != total_bytes:
                       raise RuntimeError(f"{label}: downloaded {state['done']} of {total_bytes} bytes")
                   progress(total_bytes, force=True)
@@ -318,8 +348,10 @@ jobs:
                       headers["Range"] = f"bytes={remote_start + have}-{remote_start + total_bytes - 1}"
                   try:
                       req = urllib.request.Request(url, headers=headers)
-                      with urllib.request.urlopen(req, timeout=300) as resp:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
                           status = getattr(resp, "status", None)
+                          if status == 206 and resp.headers.get("Content-Range", "").partition("/")[0] != headers.get("Range", "").replace("=", " "):
+                              raise RuntimeError("Incorrect stream Content-Range")
                           if total_bytes and have > 0 and status != 206:
                               raise RuntimeError(f"Resume returned HTTP {status}; expected 206")
                           with open(dest_path, "ab" if have > 0 else "wb") as handle:
@@ -488,55 +520,22 @@ jobs:
               all_audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
               explicit_langs = [l for l in selected_langs if l and l != "*"]
               keep_all_langs = ("*" in selected_langs) or (len(selected_langs) == 0)
-              audio_map = {}
-              ordered_langs = []
-              for s in streams:
-                  if s.get("codec_type") != "audio":
-                      continue
-                  lang = (s.get("tags", {}).get("language") or "und").lower()[:3]
-                  br = int(s.get("bit_rate") or 0)
-                  if keep_all_langs or (lang in explicit_langs):
-                      if lang not in audio_map:
-                          ordered_langs.append(lang)
-                      prev = audio_map.get(lang)
-                      if not prev or br > prev[1]:
-                          audio_map[lang] = (s["index"], br)
-
-              target_langs = ordered_langs if keep_all_langs else explicit_langs
-              if len(explicit_langs) > 0:
-                  missing_langs = [l for l in explicit_langs if l not in audio_map]
-                  if missing_langs:
-                      raise RuntimeError(f"Selected audio language(s) not found in source: {', '.join(missing_langs)}")
-              cmd = [
-                  "ffmpeg", "-y", "-i", in_file,
-                  "-map", f"0:{video_idx}",
-                  "-c:v", "libx264", "-preset", "slow", "-crf", "26",
-                  "-vf", "scale=-2:'min(ih,540)'", "-pix_fmt", "yuv420p",
-              ]
-              out_a = 0
-              for lang in target_langs:
-                  if lang in audio_map:
-                      idx, br = audio_map[lang]
-                      target_kbps = max(64, min(196, (br // 1000) if br > 0 else 128))
-                      cmd += [
-                          "-map", f"0:{idx}",
-                          f"-c:a:{out_a}", "aac",
-                          f"-ac:a:{out_a}", "2",
-                          f"-b:a:{out_a}", f"{target_kbps}k",
-                          f"-metadata:s:a:{out_a}", f"language={lang}",
-                      ]
-                      out_a += 1
-
-              if len(explicit_langs) > 0 and out_a == 0:
-                  raise RuntimeError("No matching audio tracks found for selected languages")
-              if keep_all_langs and len(all_audio_streams) > 0 and out_a == 0:
-                  raise RuntimeError("Audio streams were detected in source but none were mapped")
+              def language(s):
+                  return (s.get("tags", {}).get("language") or "und").lower()[:3]
+              selected = all_audio_streams if keep_all_langs else [
+                  s for lang in dict.fromkeys(explicit_langs) for s in all_audio_streams if language(s) == lang]
+              if not keep_all_langs and set(explicit_langs) - set(map(language, selected)):
+                  raise RuntimeError("Selected audio language missing from source")
+              video = next(s for s in streams if s["index"] == video_idx)
+              cmd = ["ffmpeg", "-y", "-xerror", "-i", in_file, "-map", f"0:{video_idx}", "-c", "copy"]
+              for i, audio in enumerate(selected):
+                  cmd += ["-map", f"0:{audio['index']}", f"-metadata:s:a:{i}", f"language={language(audio)}"]
 
               cmd += ["-sn", "-dn", "-map_chapters", "-1", "-progress", "pipe:1", "-nostats",
                       "-f", "hls", "-hls_time", "6", "-hls_segment_type", "fmp4",
                       "-hls_playlist_type", "vod", "-hls_flags", "single_file",
                       "-hls_segment_filename", out_file, "/tmp/index.m3u8"]
-              report("encoding", 0, None, "Starting encoder...")
+              report("encoding", 0, None, "Packaging single-file HLS...")
               proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
               t_enc_start = time.time()
               last_rep = t_enc_start
@@ -584,7 +583,7 @@ jobs:
                   packaged.write(playlist)
                   packaged.write(struct.pack(">I8s", len(playlist), b"PTSHLS01"))
               report("encoding", 100, 0, cur_speed)
-              report("verifying", 50, None, "Validating 540p publish gates...")
+              report("verifying", 50, None, "Checking copied streams...")
 
               ver_raw = subprocess.check_output(
                   ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", out_file]
@@ -593,17 +592,20 @@ jobs:
               vs = [s for s in ver.get("streams", []) if s.get("codec_type") == "video"]
               aus = [s for s in ver.get("streams", []) if s.get("codec_type") == "audio"]
               subs = [s for s in ver.get("streams", []) if s.get("codec_type") == "subtitle"]
-              if len(vs) != 1 or vs[0].get("codec_name") != "h264" or int(vs[0].get("height") or 9999) > 540:
-                  raise RuntimeError("Publish gate verification failed: invalid video recipe")
+              if len(vs) != 1 or any(vs[0].get(k) != video.get(k) for k in ("codec_name","width","height")):
+                  raise RuntimeError("Publish gate verification failed: video changed")
+              if abs(float(ver["format"]["duration"]) - duration_us/1000000) > 5 and duration_us > 1:
+                  raise RuntimeError("Publish gate verification failed: duration changed")
               if len(subs) > 0:
                   raise RuntimeError("Publish gate verification failed: subtitles must be stripped")
               if len(explicit_langs) > 0 and len(aus) == 0:
                   raise RuntimeError("Publish gate verification failed: encoded output has zero audio tracks")
               if keep_all_langs and len(all_audio_streams) > 0 and len(aus) == 0:
                   raise RuntimeError("Publish gate verification failed: source audio tracks lost during encoding")
-              for a_s in aus:
-                  if a_s.get("codec_name") != "aac" or int(a_s.get("channels") or 0) != 2:
-                      raise RuntimeError("Publish gate verification failed: audio tracks must be AAC stereo")
+              def audio_signature(s):
+                  return (s.get("codec_name"), s.get("channels"), s.get("sample_rate"), language(s))
+              if list(map(audio_signature, aus)) != list(map(audio_signature, selected)):
+                  raise RuntimeError("Publish gate verification failed: audio streams changed")
 
               h = hashlib.sha256()
               total_out = os.path.getsize(out_file)
@@ -714,9 +716,21 @@ jobs:
                   headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
                   method="POST",
               )
-              with urllib.request.urlopen(commit_req, timeout=1200) as resp:
-                  if resp.status >= 400:
-                      raise RuntimeError(f"VPS commit rejected: HTTP {resp.status}")
+              try:
+                  with urllib.request.urlopen(commit_req, timeout=1200) as resp:
+                      if not json.load(resp).get("ok"):
+                          raise RuntimeError("VPS did not confirm publication")
+              except urllib.error.HTTPError as err:
+                  detail = "verification failed"
+                  try:
+                      reason = str(json.loads(err.read(1024)).get("error", ""))
+                      if reason.startswith(("Invalid HLS", "Incomplete HLS", "Publish gate failed", "Uploaded file", "Attempt fenced")):
+                          detail = reason[:180]
+                      elif "ffprobe" in reason:
+                          detail = "ffprobe failed or timed out"
+                  except ValueError:
+                      pass
+                  raise RuntimeError(f"VPS commit rejected: HTTP {err.code}: {detail}") from None
               print("Completed job", JOB_ID)
 
           try:
