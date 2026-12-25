@@ -540,21 +540,36 @@ jobs:
               explicit_langs = [l for l in selected_langs if l and l != "*"]
               keep_all_langs = ("*" in selected_langs) or (len(selected_langs) == 0)
               def language(s):
-                  return (s.get("tags", {}).get("language") or "und").lower()[:3]
-              selected = all_audio_streams if keep_all_langs else [
-                  s for lang in dict.fromkeys(explicit_langs) for s in all_audio_streams if language(s) == lang]
-              if not keep_all_langs and set(explicit_langs) - set(map(language, selected)):
+                  tags = s.get("tags") or {}
+                  raw = (tags.get("language") or tags.get("LANGUAGE") or "und").strip().lower()
+                  code = raw.replace("_","-").split("-")[0]
+                  aliases = {"kn":"kan","ta":"tam","te":"tel","en":"eng","hi":"hin","ml":"mal",
+                             "ja":"jpn","ko":"kor","es":"spa","fr":"fra","de":"deu","it":"ita",
+                             "pt":"por","ru":"rus","zh":"zho","ar":"ara","fre":"fra","ger":"deu","chi":"zho",
+                             "japanese":"jpn","korean":"kor","spanish":"spa","french":"fra","german":"deu"}
+                  return aliases.get(code, code[:3])
+              def bitrate(s):
+                  return int(s.get("bit_rate") or 0)
+              best = {}
+              for audio in all_audio_streams:
+                  lang = language(audio)
+                  if lang not in best or bitrate(audio) > bitrate(best[lang]):
+                      best[lang] = audio
+              if not keep_all_langs and set(explicit_langs) - set(best):
                   raise RuntimeError("Selected audio language missing from source")
-              video = next(s for s in streams if s["index"] == video_idx)
-              cmd = ["ffmpeg", "-y", "-xerror", "-i", in_file, "-map", f"0:{video_idx}", "-c", "copy"]
+              selected = list(best.values()) if keep_all_langs else [best[l] for l in dict.fromkeys(explicit_langs)]
+              encoded = os.path.join(os.path.dirname(out_file), "encoded.mp4")
+              cmd = ["ffmpeg", "-y", "-i", in_file, "-map", f"0:{video_idx}",
+                     "-c:v", "libx264", "-preset", "slow", "-crf", "26",
+                     "-vf", "scale=-2:'min(ih,540)'", "-pix_fmt", "yuv420p"]
               for i, audio in enumerate(selected):
-                  cmd += ["-map", f"0:{audio['index']}", f"-metadata:s:a:{i}", f"language={language(audio)}"]
+                  kbps = max(64, min(196, bitrate(audio) // 1000 if bitrate(audio) > 0 else 128))
+                  cmd += ["-map", f"0:{audio['index']}", f"-c:a:{i}", "aac", f"-ac:a:{i}", "2",
+                          f"-b:a:{i}", f"{kbps}k", f"-metadata:s:a:{i}", f"language={language(audio)}"]
 
-              cmd += ["-sn", "-dn", "-map_chapters", "-1", "-progress", "pipe:1", "-nostats",
-                      "-f", "hls", "-hls_time", "6", "-hls_segment_type", "fmp4",
-                      "-hls_playlist_type", "vod", "-hls_flags", "single_file",
-                      "-hls_segment_filename", out_file, "/tmp/index.m3u8"]
-              report("encoding", 0, None, "Packaging single-file HLS...")
+              cmd += ["-sn", "-dn", "-map_chapters", "-1", "-movflags", "+faststart",
+                      "-progress", "pipe:1", "-nostats", encoded]
+              report("encoding", 0, None, "Encoding H.264 MP4 (up to 540p)...")
               proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
               t_enc_start = time.time()
               last_rep = t_enc_start
@@ -593,6 +608,14 @@ jobs:
               rc = proc.wait()
               if rc != 0:
                   raise RuntimeError(("\n".join(output_tail))[-400:])
+              report("encoding", 100, 0, cur_speed)
+              report("verifying", 5, None, "Packaging encoded MP4 as single-file HLS...")
+              os.unlink(in_file)
+              subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-xerror", "-i", encoded,
+                      "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+                      "-f", "hls", "-hls_time", "6", "-hls_segment_type", "fmp4",
+                      "-hls_playlist_type", "vod", "-hls_flags", "single_file",
+                      "-hls_segment_filename", out_file, "/tmp/index.m3u8"], check=True)
               with open("/tmp/index.m3u8", "rb") as playlist_file:
                   playlist = playlist_file.read()
               if b"#EXT-X-BYTERANGE:" not in playlist or not playlist.rstrip().endswith(b"#EXT-X-ENDLIST"):
@@ -601,8 +624,7 @@ jobs:
                   packaged.write(struct.pack(">I4s", len(playlist)+20, b"free"))
                   packaged.write(playlist)
                   packaged.write(struct.pack(">I8s", len(playlist), b"PTSHLS01"))
-              report("encoding", 100, 0, cur_speed)
-              report("verifying", 50, None, "Checking copied streams...")
+              report("verifying", 50, None, "Checking H.264 video and AAC audio...")
 
               ver_raw = subprocess.check_output(
                   ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", out_file]
@@ -611,8 +633,8 @@ jobs:
               vs = [s for s in ver.get("streams", []) if s.get("codec_type") == "video"]
               aus = [s for s in ver.get("streams", []) if s.get("codec_type") == "audio"]
               subs = [s for s in ver.get("streams", []) if s.get("codec_type") == "subtitle"]
-              if len(vs) != 1 or any(vs[0].get(k) != video.get(k) for k in ("codec_name","width","height")):
-                  raise RuntimeError("Publish gate verification failed: video changed")
+              if len(vs) != 1 or vs[0].get("codec_name") != "h264" or not 0 < vs[0].get("height", 0) <= 540:
+                  raise RuntimeError("Publish gate verification failed: expected H.264 up to 540p")
               if abs(float(ver["format"]["duration"]) - duration_us/1000000) > 5 and duration_us > 1:
                   raise RuntimeError("Publish gate verification failed: duration changed")
               if len(subs) > 0:
@@ -621,10 +643,10 @@ jobs:
                   raise RuntimeError("Publish gate verification failed: encoded output has zero audio tracks")
               if keep_all_langs and len(all_audio_streams) > 0 and len(aus) == 0:
                   raise RuntimeError("Publish gate verification failed: source audio tracks lost during encoding")
-              def audio_signature(s):
-                  return (s.get("codec_name"), s.get("channels"), s.get("sample_rate"), language(s))
-              if list(map(audio_signature, aus)) != list(map(audio_signature, selected)):
-                  raise RuntimeError("Publish gate verification failed: audio streams changed")
+              if any(a.get("codec_name") != "aac" or a.get("channels") != 2 for a in aus):
+                  raise RuntimeError("Publish gate verification failed: expected AAC stereo")
+              if list(map(language, aus)) != list(map(language, selected)):
+                  raise RuntimeError("Publish gate verification failed: audio languages changed")
 
               h = hashlib.sha256()
               total_out = os.path.getsize(out_file)
