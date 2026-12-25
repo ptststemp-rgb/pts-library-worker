@@ -210,6 +210,30 @@ jobs:
               with urllib.request.urlopen(req, timeout=timeout) as response:
                   return json.load(response)
 
+          def _put_blomp(url, filename, total):
+              if urllib.parse.urlsplit(url).scheme != "https":
+                  raise ValueError("Invalid upload endpoint")
+              def blocks():
+                  started = last = time.monotonic()
+                  sent = 0
+                  with open(filename, "rb") as source:
+                      while True:
+                          data = source.read(1024 * 1024)
+                          if not data:
+                              break
+                          yield data
+                          sent += len(data)
+                          now = time.monotonic()
+                          if now-last >= 2:
+                              speed = sent / (now-started)
+                              report("uploading_blomp", min(99, 100*sent/total), int((total-sent)/speed), f"{speed/1e6:.1f} MB/s")
+                              last = now
+              req = urllib.request.Request(url, data=blocks(), method="PUT",
+                  headers={"Content-Type":"video/mp4","Content-Length":str(total)})
+              with urllib.request.urlopen(req, timeout=180) as response:
+                  if response.status not in (200, 201, 204):
+                      raise RuntimeError("Blomp PUT rejected")
+
           def _send_blomp_part(upload_id, number, offset, data, total):
               part = {"uploadId": upload_id, "partNumber": number}
               signed_url = _upload_json("/api/worker/blomp/multipart/part-url", part)["uploadUrl"]
@@ -682,7 +706,17 @@ jobs:
                   print(f"Blomp live check warning: {b_err}", file=sys.stderr)
                   blomp_decision = {"shouldUpload": False}
 
-              if blomp_decision.get("transport") == "swift":
+              if blomp_decision.get("transport") == "s3-put" and blomp_decision.get("shouldUpload"):
+                  blomp_slot = blomp_decision["blompSlot"]
+                  blomp_upload_id = "s3-put"
+                  report("uploading_blomp", 0, None, "Uploading to Blomp via S3")
+                  try:
+                      _put_blomp(blomp_decision["blompUploadUrl"], out_file, total_out)
+                      blomp_uploaded = True
+                      report("uploading_blomp", 100, 0, "Staged on Blomp")
+                  except Exception as exc:
+                      print("Blomp Swift: retry from VPS after S3 PUT failure", type(exc).__name__)
+              elif blomp_decision.get("transport") == "swift":
                   print("Blomp Swift: verified VPS publication will queue the cloud copy")
               elif blomp_decision.get("shouldUpload"):
                   blomp_slot = blomp_decision.get("blompSlot")
