@@ -587,9 +587,14 @@ jobs:
                      "-c:v", "libx264", "-preset", "slow", "-crf", "26",
                      "-vf", "scale=-2:'min(ih,540)'", "-pix_fmt", "yuv420p"]
               for i, audio in enumerate(selected):
-                  kbps = max(64, min(196, bitrate(audio) // 1000 if bitrate(audio) > 0 else 128))
-                  cmd += ["-map", f"0:{audio['index']}", f"-c:a:{i}", "aac", f"-ac:a:{i}", "2",
-                          f"-b:a:{i}", f"{kbps}k", f"-metadata:s:a:{i}", f"language={language(audio)}"]
+                  cmd += ["-map", f"0:{audio['index']}"]
+                  if (grant.get("copyEinthusanStereo") is True and
+                          audio.get("codec_name") == "aac" and audio.get("channels") == 2):
+                      cmd += [f"-c:a:{i}", "copy"]
+                  else:
+                      kbps = max(64, min(196, bitrate(audio) // 1000 if bitrate(audio) > 0 else 128))
+                      cmd += [f"-c:a:{i}", "aac", f"-ac:a:{i}", "2", f"-b:a:{i}", f"{kbps}k"]
+                  cmd += [f"-metadata:s:a:{i}", f"language={language(audio)}"]
 
               cmd += ["-sn", "-dn", "-map_chapters", "-1", "-movflags", "+faststart",
                       "-progress", "pipe:1", "-nostats", encoded]
