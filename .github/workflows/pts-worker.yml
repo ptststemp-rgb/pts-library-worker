@@ -286,7 +286,7 @@ jobs:
                                   delay = err.headers.get("Retry-After", "1")
                                   time.sleep(min(15, max(1, int(delay) if delay.isdigit() else 1)) + random.random())
                                   continue
-                              if err.code not in (408, 500, 502, 503, 504):
+                              if err.code not in (408, 499, 500, 502, 503, 504):
                                   raise
                               failures += 1
                               if failures >= max_failures:
