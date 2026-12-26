@@ -256,6 +256,7 @@ jobs:
                   raise RuntimeError(f"Invalid VPS acknowledgement at {offset}")
 
           def _parallel_upload(filename, total, part_size, connections, stage, send, completed=None):
+              import http.client, sys
               count = (total + part_size - 1) // part_size
               if count < 1:
                   raise ValueError("Empty upload")
@@ -273,7 +274,9 @@ jobs:
                       data = os.pread(source.fileno(), length, offset)
                       if len(data) != length:
                           raise RuntimeError(f"Short source read for part {number}")
-                      busy_until = time.monotonic() + 300
+                      vps = stage == "transferring_vps"
+                      busy_until = time.monotonic() + (900 if vps else 300)
+                      max_failures = 15 if vps else 5
                       failures = 0
                       while True:
                           try:
@@ -286,13 +289,16 @@ jobs:
                               if err.code not in (408, 500, 502, 503, 504):
                                   raise
                               failures += 1
-                              if failures >= 5:
+                              if failures >= max_failures:
                                   raise
-                          except (OSError, ValueError, RuntimeError):
+                          except (OSError, ValueError, RuntimeError, http.client.IncompleteRead):
                               failures += 1
-                              if failures >= 5:
+                              if failures >= max_failures:
                                   raise
-                          time.sleep(min(10, 2 ** (failures - 1)) + random.random())
+                          delay = min(45 if vps else 10, 2 ** (failures - 1))
+                          if vps:
+                              print(f"VPS chunk {number}: retry {failures} in {delay}s", file=sys.stderr)
+                          time.sleep(delay + random.random())
 
                   pool = concurrent.futures.ThreadPoolExecutor(max_workers=connections)
                   try:
@@ -559,8 +565,7 @@ jobs:
                   report("downloading",100,0,None)
                   return langs[match[2]]
 
-          def run_pipeline():
-              global GRANT_TOKEN
+          def _exchange_grant(remaining=3):
               audience = CONTROL_URL + "/worker/" + os.environ["CORRELATION_ID"]
               oidc_req = urllib.request.Request(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] +
                   "&audience=" + urllib.parse.quote(audience, safe=""),
@@ -580,13 +585,24 @@ jobs:
                   headers={"Content-Type": "application/json", "User-Agent": "PTS-Worker/1.0"},
                   method="POST",
               )
-              with urllib.request.urlopen(grant_req, timeout=30) as resp:
-                  ct = resp.headers.get("Content-Type", "")
-                  raw = resp.read().decode("utf-8", errors="replace")
-                  if "json" not in ct.lower():
-                      raise RuntimeError(f"Grant exchange returned non-JSON ({ct})")
-                  grant = json.loads(raw)
+              try:
+                  with urllib.request.urlopen(grant_req, timeout=120) as resp:
+                      ct = resp.headers.get("Content-Type", "")
+                      raw = resp.read().decode("utf-8", errors="replace")
+                      if "json" not in ct.lower():
+                          raise RuntimeError(f"Grant exchange returned non-JSON ({ct})")
+                      return json.loads(raw)
+              except urllib.error.HTTPError as error:
+                  if remaining <= 0 or error.code not in (401, 429, 500, 502, 503, 504):
+                      raise
+                  error.close()
+              # Each retry repeats all OIDC, dispatch and workflow checks.
+              time.sleep(2 ** (5 - remaining) + random.random())
+              return _exchange_grant(remaining - 1)
 
+          def run_pipeline():
+              global GRANT_TOKEN
+              grant = _exchange_grant()
               GRANT_TOKEN = grant["grantToken"]
               print("::add-mask::" + GRANT_TOKEN, flush=True)
               report("installing_deps", 30, None, "Updating package index...")
@@ -908,10 +924,23 @@ jobs:
                   except Exception as b_err:
                       print(f"Blomp multipart warning: {str(b_err)[:300]}", file=sys.stderr)
 
+              deadline = time.monotonic() + 5400
+              while True:
+                  report("transferring_vps", 0, None, "Waiting for VPS upload slot...")
+                  try:
+                      if _upload_json("/api/worker/upload/slot", {}).get("ready"):
+                          break
+                  except urllib.error.HTTPError as error:
+                      if error.code not in (408, 429, 500, 502, 503, 504):
+                          raise
+                      error.close()
+                  except (OSError, ValueError):
+                      pass
+                  if time.monotonic() >= deadline:
+                      raise RuntimeError("Timed out waiting for VPS upload slot")
+                  time.sleep(8 + 4 * random.random())
               report("transferring_vps", 0, None, "Preparing transfer...")
-              # Older control servers only admit one chunk per attempt.
-              vps_connections = max(1, min(3, int(grant.get("vpsUploadConnections", 1))))
-              _parallel_upload(out_file, total_out, 8 * 1024 * 1024, vps_connections, "transferring_vps", _send_vps_chunk)
+              _parallel_upload(out_file, total_out, 8 * 1024 * 1024, 1, "transferring_vps", _send_vps_chunk)
 
               commit_req = urllib.request.Request(
                   f"{CONTROL_URL}/api/worker/upload/{JOB_ID}/{ATTEMPT_ID}/commit",
