@@ -924,22 +924,7 @@ jobs:
                   except Exception as b_err:
                       print(f"Blomp multipart warning: {str(b_err)[:300]}", file=sys.stderr)
 
-              deadline = time.monotonic() + 5400
-              while True:
-                  report("transferring_vps", 0, None, "Waiting for VPS upload slot...")
-                  try:
-                      if _upload_json("/api/worker/upload/slot", {}).get("ready"):
-                          break
-                  except urllib.error.HTTPError as error:
-                      if error.code not in (408, 429, 500, 502, 503, 504):
-                          raise
-                      error.close()
-                  except (OSError, ValueError):
-                      pass
-                  if time.monotonic() >= deadline:
-                      raise RuntimeError("Timed out waiting for VPS upload slot")
-                  time.sleep(8 + 4 * random.random())
-              report("transferring_vps", 0, None, "Preparing transfer...")
+              report("transferring_vps", 0, None, "Uploading to VPS...")
               _parallel_upload(out_file, total_out, 8 * 1024 * 1024, 1, "transferring_vps", _send_vps_chunk)
 
               commit_req = urllib.request.Request(
